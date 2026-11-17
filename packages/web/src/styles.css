@@ -411,4 +411,10 @@ li.selected .entry-row {
   .app:not(.reader-open) {
     grid-template-rows: auto 1fr;
   }
+
+  /* the feed list must not eat the whole first screen — cap it and let the
+     article list peek below */
+  .app:not(.reader-open) .sidebar {
+    max-height: 42vh;
+  }
 }
