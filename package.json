@@ -1,0 +1,23 @@
+{
+  "name": "memogarden-readly",
+  "private": true,
+  "version": "0.1.0",
+  "description": "readly — RSS reader PWA on MemoGarden (the first MemoGarden app)",
+  "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "npm run build -w @readly/server && npm run build -w @readly/web",
+    "test": "npm run test -w @readly/server && npm run test -w @readly/web",
+    "readly": "node packages/server/dist/bin/readly.js",
+    "web:dev": "npm run dev -w @readly/web"
+  },
+  "devDependencies": {
+    "@types/node": "^24",
+    "typescript": "^5"
+  }
+}

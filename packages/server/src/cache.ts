@@ -1,0 +1,185 @@
+/** In-memory entry/subscription cache over MemoGarden facts.
+ *
+ * The /mg query op has no metadata filters, no date ranges, and a 100/page
+ * cap, and every row carries the full untruncated article body — so the
+ * server keeps all entries in memory and serves trimmed list payloads to
+ * the client. Entries are immutable facts (append-only ingest, revisions
+ * come as separate Note facts which v1 ignores), so the cache only ever
+ * grows: a refresh pages newest-first and stops at the first page made
+ * entirely of known rows.
+ */
+
+import type { MemoFactRow, MemoSource } from './memo.js'
+
+export interface ReadlyFeed {
+  uuid: string
+  xmlUrl: string
+  title: string
+  htmlUrl: string | null
+  categories: string[]
+}
+
+export interface ReadlyEntry {
+  uuid: string
+  /** "<feed xml_url>\n<entry_id>" — the platform identity chain; see state.ts. */
+  key: string
+  /** Subscription xml_url (metadata.feed). */
+  feed: string
+  feedTitle: string | null
+  entryId: string
+  title: string
+  link: string | null
+  published: string | null
+  author: string | null
+  snippet: string
+  canonicalAt: string
+  description: string
+  contentType: string
+}
+
+export interface SyncStats {
+  entries: number
+  feeds: number
+  freshEntries: number
+  pages: number
+}
+
+/** Safety bound: 500 pages × 100/page = 50k entries before we stop trusting
+ *  the top-up walk. At personal-feed scale this is years away. */
+const MAX_PAGES = 500
+
+const SNIPPET_LEN = 220
+
+export function entryKey(feed: string, entryId: string): string {
+  return `${feed}\n${entryId}`
+}
+
+/** Plain-text teaser for list rows — strip tags/scripts, unescape the
+ *  handful of entities feeds actually use, collapse whitespace. */
+export function snippetFrom(html: string): string {
+  const text = html
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#0?39;/gi, "'")
+    .replace(/\s+/g, ' ')
+    .trim()
+  return text.length > SNIPPET_LEN ? `${text.slice(0, SNIPPET_LEN - 1)}…` : text
+}
+
+function timestampOf(value: unknown): number {
+  if (typeof value !== 'string' || !value) return 0
+  const ms = Date.parse(value)
+  return Number.isNaN(ms) ? 0 : ms
+}
+
+export class EntryCache {
+  readonly entries = new Map<string, ReadlyEntry>()
+  readonly feeds = new Map<string, ReadlyFeed>()
+  private ordered: ReadlyEntry[] = []
+  private syncInFlight: Promise<SyncStats> | null = null
+
+  /** Entries sorted canonical_at desc (published → updated → realized_at). */
+  get list(): readonly ReadlyEntry[] {
+    return this.ordered
+  }
+
+  /** Overlap-guarded: a sync in flight wins, callers join it. */
+  sync(memo: MemoSource): Promise<SyncStats> {
+    this.syncInFlight ??= this.doSync(memo).finally(() => {
+      this.syncInFlight = null
+    })
+    return this.syncInFlight
+  }
+
+  private async doSync(memo: MemoSource): Promise<SyncStats> {
+    // Subscriptions: a page or two at personal scale — always full refetch.
+    await memo.queryFacts('Subscription', ({ results }) => {
+      for (const row of results) this.absorbFeed(row)
+      return true
+    })
+
+    const before = this.entries.size
+    let pages = 0
+    await memo.queryFacts('Entry', ({ results }) => {
+      pages++
+      let known = 0
+      for (const row of results) {
+        if (this.entries.has(row.uuid)) {
+          known++
+          continue
+        }
+        this.absorbEntry(row)
+      }
+      // Top-up stop: rows arrive newest-realized_at-first, so a page made
+      // entirely of known rows means everything newer is already cached.
+      if (results.length > 0 && known === results.length) return false
+      return pages < MAX_PAGES
+    })
+
+    this.rebuild()
+    return {
+      entries: this.entries.size,
+      feeds: this.feeds.size,
+      freshEntries: this.entries.size - before,
+      pages,
+    }
+  }
+
+  private absorbFeed(row: MemoFactRow): void {
+    const xmlUrl = row.data.xml_url
+    if (typeof xmlUrl !== 'string' || !xmlUrl) return
+    const categories = Array.isArray(row.data.categories)
+      ? row.data.categories.filter((c): c is string => typeof c === 'string')
+      : []
+    this.feeds.set(xmlUrl, {
+      uuid: row.uuid,
+      xmlUrl,
+      title: typeof row.data.title === 'string' && row.data.title ? row.data.title : xmlUrl,
+      htmlUrl: typeof row.data.html_url === 'string' ? row.data.html_url : null,
+      categories,
+    })
+  }
+
+  /** Absorb one Entry fact. Rows without the identity chain (entry_id +
+   *  metadata.feed) are skipped — the schema makes entry_id required but the
+   *  wire is not trusted. */
+  private absorbEntry(row: MemoFactRow): void {
+    const entryId = row.data.entry_id
+    const feed = row.metadata?.feed
+    if (typeof entryId !== 'string' || !entryId || typeof feed !== 'string' || !feed) return
+    const feedTitle =
+      typeof row.metadata?.feed_title === 'string' && row.metadata.feed_title
+        ? row.metadata.feed_title
+        : (this.feeds.get(feed)?.title ?? null)
+    const published = typeof row.data.published === 'string' ? row.data.published : null
+    const description = typeof row.data.description === 'string' ? row.data.description : ''
+    this.entries.set(row.uuid, {
+      uuid: row.uuid,
+      key: entryKey(feed, entryId),
+      feed,
+      feedTitle,
+      entryId,
+      title: typeof row.data.title === 'string' && row.data.title ? row.data.title : entryId,
+      link: typeof row.data.link === 'string' ? row.data.link : null,
+      published,
+      author: typeof row.data.author === 'string' ? row.data.author : null,
+      snippet: snippetFrom(description),
+      canonicalAt:
+        (typeof row.canonical_at === 'string' && row.canonical_at) || published || row.realized_at || '',
+      description,
+      contentType: typeof row.data.content_type === 'string' ? row.data.content_type : 'text/html',
+    })
+  }
+
+  private rebuild(): void {
+    this.ordered = [...this.entries.values()].sort(
+      (a, b) => timestampOf(b.canonicalAt) - timestampOf(a.canonicalAt),
+    )
+  }
+}

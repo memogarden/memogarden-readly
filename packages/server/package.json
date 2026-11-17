@@ -1,0 +1,20 @@
+{
+  "name": "@readly/server",
+  "private": true,
+  "version": "0.1.0",
+  "description": "readly serve — static host + JSON API over the MemoGarden entry cache + read state",
+  "type": "module",
+  "main": "dist/serve.js",
+  "bin": {
+    "readly": "dist/bin/readly.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "typescript": "^5",
+    "vitest": "^5.0.4"
+  }
+}
