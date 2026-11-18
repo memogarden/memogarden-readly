@@ -329,8 +329,14 @@ li.selected .entry-row {
   font-size: 14px;
 }
 
-.text-btn:hover {
+.text-btn:not(:disabled):hover {
   border-color: var(--accent);
+}
+
+.text-btn:disabled {
+  color: var(--ink-soft);
+  opacity: 0.5;
+  cursor: default;
 }
 
 .reader-title {

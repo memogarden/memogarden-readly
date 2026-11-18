@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react'
+import { useCallback, useMemo, useState } from 'react'
 import { Sidebar } from './components/Sidebar.js'
 import { EntryList } from './components/EntryList.js'
 import { Reader } from './components/Reader.js'
@@ -18,6 +18,19 @@ export default function App() {
       markRead.mutate([uuid]) // read on open — optimistic, idempotent server-side
     },
     [markRead],
+  )
+
+  /** Prev/next walk the loaded rows of the current view (the list pane's
+   *  order, newest-first). Previous = the row above (newer), next = the row
+   *  below (older); both only reach rows already loaded. */
+  const rows = useMemo(() => entries.data?.pages.flatMap((p) => p.entries) ?? [], [entries.data])
+  const index = selected ? rows.findIndex((e) => e.uuid === selected) : -1
+  const navigate = useCallback(
+    (delta: -1 | 1) => {
+      const target = rows[index + delta]
+      if (target) open(target.uuid)
+    },
+    [rows, index, open],
   )
 
   const toggleUnread = useCallback(
@@ -59,6 +72,9 @@ export default function App() {
       <Reader
         entry={detail.data ?? null}
         isLoading={detail.isLoading}
+        hasPrev={index > 0}
+        hasNext={index >= 0 && index < rows.length - 1}
+        onNavigate={navigate}
         onClose={() => setSelected(null)}
         onToggleUnread={toggleUnread}
       />
