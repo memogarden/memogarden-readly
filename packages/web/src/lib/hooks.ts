@@ -112,9 +112,12 @@ export function useMarkUnread() {
 }
 
 /** Mark every currently-loaded unread article read (the "mark all read"
- *  button). Operates on what the list has loaded — the backlog beyond the
- *  loaded pages stays for further clicks ("load more" then mark again). */
+ *  button), then refetch the lists — in an unread view the just-marked rows
+ *  leave the filtered set and the next unread batch slides into their place
+ *  (offsets are positions in the server's filtered set, so a page-0 refetch
+ *  is exactly "the next 100 unread"). */
 export function useMarkAllRead() {
+  const qc = useQueryClient()
   const markRead = useMarkRead()
   return useMutation({
     mutationFn: async (rows: EntryRow[]) => {
@@ -124,6 +127,9 @@ export function useMarkAllRead() {
         await markRead.mutateAsync(unread.slice(i, i + CHUNK))
       }
       return unread.length
+    },
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ['entries'] })
     },
   })
 }

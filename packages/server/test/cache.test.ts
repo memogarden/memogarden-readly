@@ -124,6 +124,32 @@ describe('EntryCache.sync', () => {
     expect(a.entries).toBe(1)
     expect(b.entries).toBe(1)
   })
+
+  it('prunes feeds that vanish from the subscription results', async () => {
+    const cache = new EntryCache()
+    const sub = (uuid: string, xmlUrl: string, title: string): MemoFactRow => ({
+      uuid,
+      type: 'Subscription',
+      data: { xml_url: xmlUrl, title },
+      metadata: {},
+    })
+    await cache.sync(
+      fakeMemo(
+        [
+          sub('s1', 'https://a.example/feed.xml', 'A'),
+          sub('s2', 'https://dead.example/feed.xml', 'Dead'),
+        ],
+        100,
+      ),
+    )
+    expect(cache.feeds.size).toBe(2)
+
+    // the import amends dropped feeds to empty data → they leave the query
+    const emptied: MemoFactRow = { uuid: 's2', type: 'Subscription', data: {}, metadata: {} }
+    await cache.sync(fakeMemo([sub('s1', 'https://a.example/feed.xml', 'A'), emptied], 100))
+    expect(cache.feeds.size).toBe(1)
+    expect(cache.feeds.has('https://dead.example/feed.xml')).toBe(false)
+  })
 })
 
 describe('ReadlyEntry shape', () => {

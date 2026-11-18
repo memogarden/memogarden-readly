@@ -78,9 +78,29 @@ function timestampOf(value: unknown): number {
   return Number.isNaN(ms) ? 0 : ms
 }
 
+/** Parse one Subscription fact. Rows without xml_url — e.g. the import's
+ *  amend-to-empty tombstones for dropped feeds — are skipped. */
+function feedFromRow(row: MemoFactRow): ReadlyFeed | null {
+  const xmlUrl = row.data.xml_url
+  if (typeof xmlUrl !== 'string' || !xmlUrl) return null
+  const categories = Array.isArray(row.data.categories)
+    ? row.data.categories.filter((c): c is string => typeof c === 'string')
+    : []
+  return {
+    uuid: row.uuid,
+    xmlUrl,
+    title: typeof row.data.title === 'string' && row.data.title ? row.data.title : xmlUrl,
+    htmlUrl: typeof row.data.html_url === 'string' ? row.data.html_url : null,
+    categories,
+  }
+}
+
 export class EntryCache {
   readonly entries = new Map<string, ReadlyEntry>()
-  readonly feeds = new Map<string, ReadlyFeed>()
+  /** Rebuilt wholesale on every sync — subscriptions can vanish from the
+   *  query results (the OPML import amends dropped feeds to empty), so the
+   *  map must prune, not just upsert. */
+  feeds: Map<string, ReadlyFeed> = new Map()
   private ordered: ReadlyEntry[] = []
   private syncInFlight: Promise<SyncStats> | null = null
 
@@ -98,11 +118,17 @@ export class EntryCache {
   }
 
   private async doSync(memo: MemoSource): Promise<SyncStats> {
-    // Subscriptions: a page or two at personal scale — always full refetch.
+    // Subscriptions: a page or two at personal scale — always full refetch,
+    // and wholesale replace (see the feeds field note above).
+    const feeds = new Map<string, ReadlyFeed>()
     await memo.queryFacts('Subscription', ({ results }) => {
-      for (const row of results) this.absorbFeed(row)
+      for (const row of results) {
+        const feed = feedFromRow(row)
+        if (feed) feeds.set(feed.xmlUrl, feed)
+      }
       return true
     })
+    this.feeds = feeds
 
     const before = this.entries.size
     let pages = 0
@@ -129,21 +155,6 @@ export class EntryCache {
       freshEntries: this.entries.size - before,
       pages,
     }
-  }
-
-  private absorbFeed(row: MemoFactRow): void {
-    const xmlUrl = row.data.xml_url
-    if (typeof xmlUrl !== 'string' || !xmlUrl) return
-    const categories = Array.isArray(row.data.categories)
-      ? row.data.categories.filter((c): c is string => typeof c === 'string')
-      : []
-    this.feeds.set(xmlUrl, {
-      uuid: row.uuid,
-      xmlUrl,
-      title: typeof row.data.title === 'string' && row.data.title ? row.data.title : xmlUrl,
-      htmlUrl: typeof row.data.html_url === 'string' ? row.data.html_url : null,
-      categories,
-    })
   }
 
   /** Absorb one Entry fact. Rows without the identity chain (entry_id +
