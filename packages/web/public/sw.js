@@ -36,7 +36,7 @@ const SHELL = [
  *  /cdn-cgi/access/login/<host> renders the login page credentialless — the
  *  edge fills in the short-lived meta param itself. Keep in sync with
  *  ACCESS_LOGIN_URL in src/lib/session.ts. */
-const ACCESS_LOGIN = 'https://readly.ngjunsiang.me/cdn-cgi/access/login/readly.ngjunsiang.me?redirect_url=%2F'
+const ACCESS_LOGIN = 'https://readly.ngjunsiang.me/cdn-cgi/access/login/readly.ngjunsiang.me?kid=43866c67e405980ef9be0df5330c4d5285e9b46bef14212250f4f514038b331a&redirect_url=%2F'
 
 self.addEventListener('install', (event) => {
   event.waitUntil(

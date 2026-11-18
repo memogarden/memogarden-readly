@@ -28,7 +28,7 @@ export function looksLikeAuthRedirect(status: number, type: string): boolean {
  *  even when the SW can't pass a dead navigation through. Keep in sync with
  *  ACCESS_LOGIN in public/sw.js. */
 export const ACCESS_LOGIN_URL =
-  'https://readly.ngjunsiang.me/cdn-cgi/access/login/readly.ngjunsiang.me?redirect_url=%2F'
+  'https://readly.ngjunsiang.me/cdn-cgi/access/login/readly.ngjunsiang.me?kid=43866c67e405980ef9be0df5330c4d5285e9b46bef14212250f4f514038b331a&redirect_url=%2F'
 
 /** One shared probe — N failing queries must not fire N probes. */
 let probing: Promise<boolean> | null = null

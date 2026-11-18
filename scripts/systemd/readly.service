@@ -1,0 +1,15 @@
+[Unit]
+Description=readly — RSS reader PWA server on MemoGarden
+After=network-online.target
+
+[Service]
+# Runs the workspace-built server via the ~/.local/bin wrapper; read state
+# lives in ~/.local/share/readly. MemoGarden credentials come from the
+# agent custody file (plain env file, 0600 — RFC-001 §6 file posture).
+EnvironmentFile=%h/.local/share/memogarden/agents/readly/env
+ExecStart=%h/.local/bin/readly serve --port 7428
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
