@@ -1,8 +1,18 @@
-import { useCallback, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Sidebar } from './components/Sidebar.js'
 import { EntryList } from './components/EntryList.js'
 import { Reader } from './components/Reader.js'
 import { useEntry, useEntries, useMarkRead, useMarkUnread, type View } from './lib/hooks.js'
+
+interface ReaderHistoryState {
+  readly: 'reader'
+  uuid: string
+}
+
+function readerState(): ReaderHistoryState | null {
+  const s = window.history.state as ReaderHistoryState | null
+  return s?.readly === 'reader' && typeof s.uuid === 'string' ? s : null
+}
 
 export default function App() {
   const [view, setView] = useState<View>({ kind: 'unread' })
@@ -40,9 +50,45 @@ export default function App() {
     [markUnread],
   )
 
+  /** Android/PWA hardware Back must close the reader, not the app: while an
+   *  article is open the app owns exactly one history entry (entered via
+   *  pushState, article→article moves replaceState so Back never walks the
+   *  article list). Any exit pops that entry, so popping back to the main
+   *  entry closes the reader. */
+  useEffect(() => {
+    const onPop = (e: PopStateEvent) => {
+      const s = e.state as ReaderHistoryState | null
+      // forward past a closed reader restores the article; plain back closes
+      setSelected(s?.readly === 'reader' && typeof s.uuid === 'string' ? s.uuid : null)
+    }
+    window.addEventListener('popstate', onPop)
+    return () => window.removeEventListener('popstate', onPop)
+  }, [])
+
+  useEffect(() => {
+    const state = readerState()
+    if (selected && !state) {
+      window.history.pushState({ readly: 'reader', uuid: selected }, '')
+    } else if (selected && state && state.uuid !== selected) {
+      // article→article (prev/next, list click): same single entry, updated
+      // payload so a forward re-entry restores the right article
+      window.history.replaceState({ readly: 'reader', uuid: selected }, '')
+    } else if (!selected && state) {
+      // stale reader entry (e.g. session restore straight into it) — strip
+      // the marker so the next Back exits the app cleanly
+      window.history.replaceState(null, '')
+    }
+  }, [selected])
+
+  const closeReader = useCallback(() => {
+    if (readerState()) window.history.back() // pops the entry; popstate closes
+    else setSelected(null)
+  }, [])
+
   const selectView = useCallback((v: View) => {
     setView(v)
-    setSelected(null)
+    if (readerState()) window.history.back() // reader entry must not survive the switch
+    else setSelected(null)
   }, [])
 
   return (
@@ -75,7 +121,7 @@ export default function App() {
         hasPrev={index > 0}
         hasNext={index >= 0 && index < rows.length - 1}
         onNavigate={navigate}
-        onClose={() => setSelected(null)}
+        onClose={closeReader}
         onToggleUnread={toggleUnread}
       />
     </div>
