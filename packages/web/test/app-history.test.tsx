@@ -105,4 +105,15 @@ describe('App history integration (Android Back closes the reader)', () => {
     expect(window.history.state?.readly ?? null).toBeNull()
     expect(screen.queryByText('Next →')).toBeNull()
   })
+
+  it('boots back into the article when reloaded mid-read (pull-to-refresh)', async () => {
+    // a reload replays the same history entry the reader owns
+    window.history.replaceState({ readly: 'reader', uuid: 'u0' }, '')
+    renderApp()
+    await screen.findByText('hi') // the reader body, straight from boot
+    expect(window.history.state?.readly).toBe('reader')
+    expect(window.history.state?.uuid).toBe('u0')
+    // restore must not re-mark the article read (only open() does that)
+    expect(vi.mocked(api.markRead)).not.toHaveBeenCalled()
+  })
 })

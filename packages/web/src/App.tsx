@@ -16,7 +16,10 @@ function readerState(): ReaderHistoryState | null {
 
 export default function App() {
   const [view, setView] = useState<View>({ kind: 'unread' })
-  const [selected, setSelected] = useState<string | null>(null)
+  // A reload (pull-to-refresh, menu reload, PWA relaunch) boots into the same
+  // history entry the reader owns — restore the open article from it instead
+  // of dropping the user back on the main view.
+  const [selected, setSelected] = useState<string | null>(() => readerState()?.uuid ?? null)
   const entries = useEntries(view)
   const detail = useEntry(selected)
   const markRead = useMarkRead()
@@ -74,8 +77,8 @@ export default function App() {
       // payload so a forward re-entry restores the right article
       window.history.replaceState({ readly: 'reader', uuid: selected }, '')
     } else if (!selected && state) {
-      // stale reader entry (e.g. session restore straight into it) — strip
-      // the marker so the next Back exits the app cleanly
+      // stale reader entry (reader closed while its entry somehow survived) —
+      // strip the marker so the next Back exits the app cleanly
       window.history.replaceState(null, '')
     }
   }, [selected])
