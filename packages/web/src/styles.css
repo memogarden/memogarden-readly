@@ -81,10 +81,27 @@ button {
   padding-top: env(safe-area-inset-top);
 }
 
+/* flex column: article body scrolls, the action bar stays docked below it */
 .reader {
-  overflow-y: auto;
-  padding: calc(16px + env(safe-area-inset-top)) 24px 48px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
   max-width: 100%;
+  min-height: 0;
+}
+
+/* no top padding: sticky offsets are measured from the padding box, so the
+   pinned titlebar must sit flush at the scroll edge to avoid a see-through
+   strip; the at-rest gap lives inside the titlebar as painted padding */
+.reader-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0 24px 24px;
+}
+
+.reader-sentinel {
+  height: 1px;
 }
 
 /* --- sidebar ---------------------------------------------------------- */
@@ -309,14 +326,70 @@ li.selected .entry-row {
 
 /* --- reader ------------------------------------------------------------ */
 
-.reader-header {
-  display: flex;
-  gap: 10px;
-  align-items: center;
-  margin-bottom: 18px;
+/* sticky title header: pinned to the top of the scroll area, collapsing to a
+   one-line header (data-compact) once the article scrolls past it */
+.reader-titlebar {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--bg);
+  padding: calc(16px + env(safe-area-inset-top)) 0 16px;
+  transition: padding 0.2s ease;
 }
 
-.reader-header .back {
+.reader-title {
+  font-size: 24px;
+  line-height: 1.25;
+  margin: 0 0 6px;
+  transition: font-size 0.2s ease, margin 0.2s ease;
+}
+
+/* feed/author/date line collapses via the grid-rows trick so it animates */
+.reader-meta-wrap {
+  display: grid;
+  grid-template-rows: 1fr;
+  transition: grid-template-rows 0.2s ease;
+}
+
+.reader-meta-wrap .reader-meta {
+  min-height: 0;
+  overflow: hidden;
+}
+
+.reader-meta {
+  color: var(--ink-soft);
+  font-size: 13px;
+  margin: 0;
+}
+
+.reader-titlebar[data-compact] {
+  padding-bottom: 8px;
+}
+
+.reader-titlebar[data-compact] .reader-title {
+  font-size: 15px;
+  margin: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.reader-titlebar[data-compact] .reader-meta-wrap {
+  grid-template-rows: 0fr;
+}
+
+.reader-actionbar {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  padding: 10px 16px calc(10px + env(safe-area-inset-bottom));
+  border-top: 1px solid var(--line);
+  background: var(--bg);
+}
+
+.reader-actionbar .back {
   font-size: 18px;
 }
 
@@ -337,18 +410,6 @@ li.selected .entry-row {
   color: var(--ink-soft);
   opacity: 0.5;
   cursor: default;
-}
-
-.reader-title {
-  font-size: 24px;
-  line-height: 1.25;
-  margin: 0 0 6px;
-}
-
-.reader-meta {
-  color: var(--ink-soft);
-  font-size: 13px;
-  margin: 0 0 24px;
 }
 
 .reader-html {
@@ -408,8 +469,12 @@ li.selected .entry-row {
     display: none;
   }
 
-  .reader {
-    padding: calc(12px + env(safe-area-inset-top)) 16px 32px;
+  .reader-scroll {
+    padding: 0 16px 24px;
+  }
+
+  .reader-titlebar {
+    padding-top: calc(12px + env(safe-area-inset-top));
   }
 
   /* when no article is selected on mobile, the list owns the screen and the
