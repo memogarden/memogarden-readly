@@ -344,6 +344,17 @@ li.selected .entry-row {
   transition: font-size 0.2s ease, margin 0.2s ease;
 }
 
+/* the title out to the original article: heading-styled, not body-link styled */
+.reader-titlelink {
+  color: inherit;
+  text-decoration: none;
+}
+
+.reader-titlelink:hover,
+.reader-titlelink:focus-visible {
+  text-decoration: underline;
+}
+
 /* feed/author/date line collapses via the grid-rows trick so it animates */
 .reader-meta-wrap {
   display: grid;

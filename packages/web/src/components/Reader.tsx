@@ -57,12 +57,22 @@ export function Reader({ entry, isLoading, hasPrev, hasNext, onNavigate, onClose
       ? <pre className="reader-plain">{entry.description}</pre>
       : <div className="reader-html" dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(entry.description) }} />
 
+  // The title is the way out to the original article (new tab); entries
+  // without a link render a plain heading.
+  const title = entry.link ? (
+    <a className="reader-titlelink" href={entry.link} target="_blank" rel="noopener noreferrer">
+      {entry.title}
+    </a>
+  ) : (
+    entry.title
+  )
+
   return (
     <section className="reader">
       <div className="reader-scroll" ref={scrollRef}>
         <div ref={sentinelRef} aria-hidden="true" className="reader-sentinel" />
         <header className="reader-titlebar" data-compact={compact || undefined}>
-          <h1 className="reader-title">{entry.title}</h1>
+          <h1 className="reader-title">{title}</h1>
           <div className="reader-meta-wrap">
             <p className="reader-meta">
               {entry.feedTitle ?? entry.feed}
@@ -96,11 +106,6 @@ export function Reader({ entry, isLoading, hasPrev, hasNext, onNavigate, onClose
         <button className="text-btn" onClick={() => onToggleUnread(entry.uuid)}>
           Mark unread
         </button>
-        {entry.link && (
-          <a className="text-btn" href={entry.link} target="_blank" rel="noopener noreferrer">
-            Open original ↗
-          </a>
-        )}
       </footer>
     </section>
   )

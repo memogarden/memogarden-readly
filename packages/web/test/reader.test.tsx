@@ -62,4 +62,20 @@ describe('Reader prev/next', () => {
     expect(document.querySelector('script')).toBeNull()
     expect(screen.getByText('ok').tagName).toBe('P')
   })
+
+  it('opens the original from the header title, not an action-bar button', () => {
+    renderReader({ entry: { ...detail('u1'), link: 'https://x/post' } })
+    const link = screen.getByRole('link', { name: 'u1' })
+    expect(link.getAttribute('href')).toBe('https://x/post')
+    expect(link.getAttribute('target')).toBe('_blank')
+    expect(link.getAttribute('rel')).toContain('noopener')
+    // the action bar must not grow the button back
+    expect(screen.queryByText('Open original')).toBeNull()
+  })
+
+  it('renders a plain heading when the entry has no link', () => {
+    renderReader({ entry: { ...detail('u1'), link: null } })
+    expect(screen.queryByRole('link')).toBeNull()
+    expect(screen.getByText('u1').tagName).toBe('H1')
+  })
 })
