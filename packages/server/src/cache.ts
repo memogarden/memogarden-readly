@@ -33,6 +33,10 @@ export interface ReadlyEntry {
   author: string | null
   snippet: string
   canonicalAt: string
+  /** When MemoGarden realized the fact — strictly new per row, so it is the
+   *  honest incremental-sync cursor (canonicalAt can be decades old when a
+   *  feed backfills). */
+  realizedAt: string
   description: string
   contentType: string
 }
@@ -76,6 +80,12 @@ function timestampOf(value: unknown): number {
   if (typeof value !== 'string' || !value) return 0
   const ms = Date.parse(value)
   return Number.isNaN(ms) ? 0 : ms
+}
+
+/** Incremental-sync cursor for a row: realization time (always fresh per
+ *  row), falling back to canonical time. */
+export function syncTimestampOf(e: ReadlyEntry): number {
+  return timestampOf(e.realizedAt) || timestampOf(e.canonicalAt)
 }
 
 /** Parse one Subscription fact. Rows without xml_url — e.g. the import's
@@ -183,6 +193,7 @@ export class EntryCache {
       snippet: snippetFrom(description),
       canonicalAt:
         (typeof row.canonical_at === 'string' && row.canonical_at) || published || row.realized_at || '',
+      realizedAt: (typeof row.realized_at === 'string' && row.realized_at) || row.canonical_at || '',
       description,
       contentType: typeof row.data.content_type === 'string' ? row.data.content_type : 'text/html',
     })

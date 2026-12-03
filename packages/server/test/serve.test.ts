@@ -189,6 +189,60 @@ describe('readly serve over HTTP', () => {
     expect(badJson.status).toBe(400)
   })
 
+  it('serves a full offline-replica snapshot on GET /api/sync', async () => {
+    const res = await fetch(`${base}/api/sync`)
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as {
+      ok: boolean
+      version: string
+      serverTime: string
+      reset: boolean
+      feeds: Array<{ xmlUrl: string; total: number; unread: number }>
+      totals: { feeds: number; entries: number; unread: number }
+      entries: Array<{ uuid: string; description: string; contentType: string; read: boolean }>
+    }
+    expect(body.ok).toBe(true)
+    expect(body.version).toBeTruthy()
+    expect(Number.isNaN(Date.parse(body.serverTime))).toBe(false)
+    expect(body.reset).toBe(true)
+    expect(body.feeds).toHaveLength(2)
+    expect(body.feeds[0]).toMatchObject({ xmlUrl: 'https://example.org/feed.xml', total: 2 })
+    expect(body.totals.entries).toBe(3)
+    // full rows incl. bodies + read flags — enough to read offline
+    expect(body.entries.map((e) => e.uuid)).toEqual(['e3', 'e2', 'e1'])
+    expect(body.entries[0].description).toContain('Body of e3')
+    expect(body.entries[0].contentType).toBe('text/html')
+    expect(body.entries[0].read).toBe(false) // e3 was marked unread again above
+    expect(body.entries[1].read).toBe(true) // e2 stayed read from the earlier mark
+    expect(body.entries[2].read).toBe(false)
+  })
+
+  it('supports ?since= incremental slices keyed on realization time', async () => {
+    const full = (await (await fetch(`${base}/api/sync`)).json()) as { serverTime: string; entries: unknown[] }
+    // nothing realized after "now" → empty slice, but not a reset snapshot
+    const res = await fetch(`${base}/api/sync?since=${encodeURIComponent(full.serverTime)}`)
+    const body = (await res.json()) as { reset: boolean; entries: string[] }
+    expect(body.reset).toBe(false)
+    expect(body.entries).toEqual([])
+
+    // a cutoff before the newest entry yields just the newer rows
+    const past = (await (await fetch(`${base}/api/sync`)).json()) as { entries: Array<{ uuid: string }> }
+    void past
+    const early = await fetch(`${base}/api/sync?since=2026-11-02T12:00:00%2B00:00`)
+    const earlyBody = (await early.json()) as { reset: boolean; entries: Array<{ uuid: string }> }
+    expect(earlyBody.reset).toBe(false)
+    expect(earlyBody.entries.map((e) => e.uuid)).toEqual(['e3'])
+  })
+
+  it('keeps POST /api/sync as the cache-refresh trigger (backwards compat)', async () => {
+    const res = await fetch(`${base}/api/sync`, { method: 'POST', body: '{}' })
+    expect(res.status).toBe(200)
+    expect((await res.json() as { ok: boolean }).ok).toBe(true)
+    // classic endpoints untouched
+    const feeds = await fetch(`${base}/api/feeds`)
+    expect((await feeds.json() as { totals: { entries: number } }).totals.entries).toBe(3)
+  })
+
   it('503s on static when the web bundle is missing', async () => {
     const res = await fetch(`${base}/`)
     expect(res.status).toBe(503)

@@ -2,6 +2,8 @@ import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import App from './App.js'
+import { ErrorBoundary } from './components/ErrorBoundary.js'
+import { initOffline, notifyAuthExpired, setPullListener } from './lib/offline.js'
 import { setSessionExpiredHandler } from './lib/session.js'
 import './styles.css'
 
@@ -15,16 +17,26 @@ const queryClient = new QueryClient({
   },
 })
 
-// Dead Access session → the API layer raises this; App-level banner + redirect
-// live in session.ts (one-shot auto-redirect with a loop guard).
-setSessionExpiredHandler(() => {
-  document.body.dataset.session = 'expired'
+// Dead Access session → the API layer raises this; the offline orchestrator
+// pauses sync and the banner shows — no redirect away from offline reading.
+setSessionExpiredHandler(() => notifyAuthExpired())
+
+// A background pull only fires this when it actually changed data; re-derive
+// react-query caches from the replica then.
+setPullListener(() => {
+  void queryClient.invalidateQueries()
 })
+
+// Hydrate the offline replica before first paint needs it — read hooks await
+// the same memoized promise.
+void initOffline()
 
 createRoot(document.getElementById('root') as HTMLElement).render(
   <StrictMode>
     <QueryClientProvider client={queryClient}>
-      <App />
+      <ErrorBoundary>
+        <App />
+      </ErrorBoundary>
     </QueryClientProvider>
   </StrictMode>,
 )

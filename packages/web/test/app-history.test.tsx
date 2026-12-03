@@ -1,60 +1,69 @@
 /** Android/PWA hardware Back must close the reader instead of exiting the
  *  app: App keeps exactly one history entry while an article is open
  *  (pushState on open, replaceState semantics via "never push twice"),
- *  and popping it lands back on the list view. */
+ *  and popping it lands back on the list view.
+ *
+ * Offline-first: data now comes from the local replica, so these tests seed
+ * the offline store instead of mocking read endpoints; only the drain calls
+ * (markRead/markUnread) are mocked at the api boundary. */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ReactNode } from 'react'
 
-vi.mock('../src/lib/api.js', () => ({
-  api: {
-    markRead: vi.fn(async () => ({ marked: 0, unknown: 0 })),
-    markUnread: vi.fn(async () => ({ marked: 0, unknown: 0 })),
-    feeds: vi.fn(async () => ({ feeds: [], totals: { feeds: 0, entries: 0, unread: 0 } })),
-    entries: vi.fn(async () => ({
-      entries: [row('u0'), row('u1')],
-      total: 2,
-      offset: 0,
-      limit: 100,
-    })),
-    entry: vi.fn(async (uuid: string) => detail(uuid)),
-    search: vi.fn(async () => ({ entries: [], query: '' })),
-    sync: vi.fn(async () => ({ ok: true as const })),
-  },
-  entriesParamsQuery: vi.fn(() => ''),
-}))
+vi.mock('../src/lib/api.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/lib/api.js')>()
+  return {
+    ...actual,
+    api: {
+      feeds: vi.fn(),
+      entries: vi.fn(),
+      entry: vi.fn(),
+      markRead: vi.fn(async () => ({ marked: 0, unknown: 0 })),
+      markUnread: vi.fn(async () => ({ marked: 0, unknown: 0 })),
+      search: vi.fn(),
+      pull: vi.fn(async () => {
+        throw new TypeError('Failed to fetch')
+      }),
+      sync: vi.fn(),
+    },
+  }
+})
 
 import { api } from '../src/lib/api.js'
 import App from '../src/App.js'
-import type { EntryDetail, EntryRow } from '../src/lib/api.js'
+import { entry, feed, freshOffline, setOnline } from './offline-helpers.js'
 
-function row(uuid: string): EntryRow {
-  return {
-    uuid,
-    feed: 'https://x/feed',
-    feedTitle: 'X',
-    entryId: uuid,
-    title: uuid,
-    link: null,
-    published: null,
-    author: null,
-    snippet: '',
-    canonicalAt: '',
-    read: false,
-  }
-}
+beforeEach(async () => {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async () => {
+      throw new TypeError('Failed to fetch')
+    }),
+  )
+  vi.mocked(api.markRead).mockClear().mockResolvedValue({ marked: 1, unknown: 0 })
+  vi.mocked(api.markUnread).mockClear().mockResolvedValue({ marked: 1, unknown: 0 })
+  setOnline(true)
+  await freshOffline(
+    [feed({ total: 2, unread: 2 })],
+    [entry('u0', { description: '<p>hi</p>' }), entry('u1', { description: '<p>hi u1</p>' })],
+  )
+  // guarantee a clean current entry (jsdom's back() is async, so popping in
+  // a loop would hang; stale deeper entries don't affect these assertions)
+  window.history.replaceState(null, '')
+})
 
-function detail(uuid: string): EntryDetail {
-  return { ...row(uuid), read: true, description: '<p>hi</p>', contentType: 'text/html' }
-}
+afterEach(() => {
+  vi.unstubAllGlobals()
+})
 
 function renderApp() {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  return render(
-    <App />,
-    { wrapper: ({ children }: { children: ReactNode }) => <QueryClientProvider client={qc}>{children}</QueryClientProvider> },
-  )
+  return render(<App />, {
+    wrapper: ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+    ),
+  })
 }
 
 async function openFirstArticle() {
@@ -62,12 +71,6 @@ async function openFirstArticle() {
   fireEvent.click(rowEl.closest('.entry-row')!)
   await screen.findByText('hi') // rendered reader body
 }
-
-beforeEach(() => {
-  // guarantee a clean current entry (jsdom's back() is async, so popping in
-  // a loop would hang; stale deeper entries don't affect these assertions)
-  window.history.replaceState(null, '')
-})
 
 describe('App history integration (Android Back closes the reader)', () => {
   it('pushes exactly one entry on open; hardware Back (popstate) closes the reader', async () => {
@@ -78,7 +81,10 @@ describe('App history integration (Android Back closes the reader)', () => {
     window.history.back() // the Android back gesture
     await waitFor(() => expect(screen.getByText('Select an article to read.')).toBeTruthy())
     expect(window.history.state?.readly ?? null).toBeNull()
-    expect(vi.mocked(api.markRead).mock.calls.map((c) => c[0])).toContainEqual(['u0'])
+    // opening marks read — via the outbox drain
+    await waitFor(() =>
+      expect(vi.mocked(api.markRead).mock.calls.map((c) => c[0])).toContainEqual(['u0']),
+    )
   })
 
   it('article→article navigation (prev/next) does not stack history entries', async () => {
@@ -114,6 +120,7 @@ describe('App history integration (Android Back closes the reader)', () => {
     expect(window.history.state?.readly).toBe('reader')
     expect(window.history.state?.uuid).toBe('u0')
     // restore must not re-mark the article read (only open() does that)
+    await new Promise((r) => setTimeout(r, 20))
     expect(vi.mocked(api.markRead)).not.toHaveBeenCalled()
   })
 })

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Sidebar } from './components/Sidebar.js'
 import { EntryList } from './components/EntryList.js'
 import { Reader } from './components/Reader.js'
+import { SyncStatus } from './components/SyncStatus.js'
 import { useEntry, useEntries, useMarkRead, useMarkUnread, type View } from './lib/hooks.js'
 
 interface ReaderHistoryState {
@@ -35,12 +36,15 @@ export default function App() {
 
   /** Prev/next walk the loaded rows of the current view (the list pane's
    *  order, newest-first). Previous = the row above (newer), next = the row
-   *  below (older); both only reach rows already loaded. */
+   *  below (older); both only reach rows already loaded. The selected row can
+   *  leave a filtered (unread) view once its refetch lands — then "next"
+   *  falls to the top of the remaining rows and "prev" is unknown. */
   const rows = useMemo(() => entries.data?.pages.flatMap((p) => p.entries) ?? [], [entries.data])
   const index = selected ? rows.findIndex((e) => e.uuid === selected) : -1
   const navigate = useCallback(
     (delta: -1 | 1) => {
-      const target = rows[index + delta]
+      const at = index === -1 && delta === 1 ? 0 : index + delta
+      const target = rows[at]
       if (target) open(target.uuid)
     },
     [rows, index, open],
@@ -96,6 +100,7 @@ export default function App() {
 
   return (
     <div className={`app ${selected ? 'reader-open' : ''}`}>
+      <SyncStatus />
       <Sidebar view={view} onSelectView={selectView} />
       <main className="list-pane">
         <header className="list-header">
@@ -122,7 +127,7 @@ export default function App() {
         entry={detail.data ?? null}
         isLoading={detail.isLoading}
         hasPrev={index > 0}
-        hasNext={index >= 0 && index < rows.length - 1}
+        hasNext={index === -1 ? rows.length > 0 : index < rows.length - 1}
         onNavigate={navigate}
         onClose={closeReader}
         onToggleUnread={toggleUnread}
