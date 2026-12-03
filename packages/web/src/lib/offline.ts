@@ -53,6 +53,7 @@ let readyPromise: Promise<void> | null = null
 let draining: Promise<void> | null = null
 let pulling: Promise<void> | null = null
 let mutationChain: Promise<void> = Promise.resolve()
+let pullTimer: ReturnType<typeof setInterval> | null = null
 
 let sortedCache: StoredEntry[] | null = null
 let lastAuthProbe = 0
@@ -91,7 +92,9 @@ export function getOfflineSnapshot(): OfflineSnapshot {
 // --- boot / hydration (Layer 2) --------------------------------------------
 
 /** Idempotent boot: open IDB, hydrate the replica once, register lifecycle
- *  listeners, drain the outbox, then pull. */
+ *  listeners, drain the outbox, then pull. A failed boot (transient storage
+ *  error) clears the memo so the next caller retries instead of wedging on a
+ *  rejected promise forever. */
 export function initOffline(): Promise<void> {
   readyPromise ??= (async () => {
     db = await openOfflineDb()
@@ -112,7 +115,11 @@ export function initOffline(): Promise<void> {
       void pullSync()
     })
   })()
-  return readyPromise
+  const booting = readyPromise
+  booting.catch(() => {
+    if (readyPromise === booting) readyPromise = null
+  })
+  return booting
 }
 
 export function whenOfflineReady(): Promise<void> {
@@ -323,6 +330,7 @@ async function flushLoop(): Promise<void> {
       setStatus('offline')
       return
     }
+    if (status === 'auth-expired') return // paused — no doomed POSTs until /health proves recovery
     const ops = await db.getAllOps()
     const op = ops.find((o) => !o.quarantined)
     if (!op) {
@@ -344,10 +352,14 @@ async function flushLoop(): Promise<void> {
         return // paused — offline reading and queued toggles stay alive
       }
       if (e instanceof ApiError && e.status >= 400 && e.status < 500) {
-        // permanent — quarantine so the queue keeps flowing; banner offers retry
+        // permanent — quarantine so the queue keeps flowing; banner offers retry.
+        // The local optimistic mark is now a lie the server will never adopt:
+        // drop the sync cursor so the next pull is a clean full resync that
+        // converges the replica back to server truth.
         op.quarantined = true
         op.error = e.message
         await db.putOp(op)
+        await db.setMeta('lastSyncAt', undefined)
         quarantined += 1
         quarantineMessage = e.message
         quarantineDismissed = false
@@ -401,7 +413,15 @@ async function doPull(): Promise<void> {
     const since = typeof sinceRow === 'string' ? sinceRow : undefined
     const payload = await api.pull(since)
     const pendingIds = await liveOpUuids() // ops enqueued mid-pull
-    const changed = await applyPull(payload, pendingIds)
+    const { changed, skipped } = await applyPull(payload, pendingIds)
+    if (skipped) {
+      // some rows were withheld for pending ops — hold the cursor at the
+      // pre-pull instant so the next pull re-fetches that window (or stays
+      // unset → the next pull is a full resync that converges 100%)
+      await store.setMeta('lastSyncAt', since)
+    } else {
+      await store.setMeta('lastSyncAt', payload.syncCursor ?? payload.serverTime)
+    }
     if (changed > 0) {
       emit()
       pullListener?.() // re-derive react-query caches from the replica
@@ -410,6 +430,12 @@ async function doPull(): Promise<void> {
   } catch (e) {
     if (await authSessionDead()) {
       setStatus('auth-expired')
+      return
+    }
+    // first-boot 503 (MemoGarden sync still landing): normal while the
+    // server boots — quiet, no sync-error chip
+    if (e instanceof ApiError && e.status === 503 && e.code === 'booting') {
+      setStatus('idle')
       return
     }
     setStatus(navigator.onLine ? 'error' : 'offline')
@@ -445,45 +471,34 @@ function sameFeed(a: StoredFeed, b: StoredFeed): boolean {
   )
 }
 
+interface PullResult {
+  /** Rows that actually changed — 0 means no invalidation, no emit, no writes. */
+  changed: number
+  /** Payload rows withheld because pending local ops still reference them —
+   *  the caller must hold the sync cursor so the next pull re-fetches them. */
+  skipped: boolean
+}
+
 /** Merge a sync payload into the replica + IDB. Dirty-only: identical rows
  *  are never rewritten. Entries queued mid-pull (`pendingIds`) are protected
- *  from stale server read flags. Returns the number of changed rows — 0 means
- *  no invalidation, no emit, no IDB writes. */
-async function applyPull(payload: SyncPayload, pendingIds: Set<string>): Promise<number> {
-  if (!db) return 0
+ *  from stale server read flags — and so are cross-device `readChanges` —
+ *  and their presence triggers a local recount of feed unread counts so the
+ *  sidebar badges never regress to stale server numbers. */
+async function applyPull(payload: SyncPayload, pendingIds: Set<string>): Promise<PullResult> {
+  if (!db) return { changed: 0, skipped: false }
   let changed = 0
-
-  // feeds: wholesale replace — subscriptions can vanish server-side
-  const nextFeeds = new Map<string, StoredFeed>()
-  const dirtyFeeds: StoredFeed[] = []
-  for (const f of payload.feeds) {
-    const next: StoredFeed = {
-      id: f.xmlUrl,
-      uuid: f.uuid,
-      xmlUrl: f.xmlUrl,
-      title: f.title,
-      htmlUrl: f.htmlUrl,
-      categories: [...f.categories],
-      total: f.total,
-      unread: f.unread,
-    }
-    nextFeeds.set(next.id, next)
-    const prev = replica.feedsById.get(next.id)
-    if (!prev || !sameFeed(prev, next)) {
-      changed++
-      dirtyFeeds.push(next)
-    }
-  }
-  if (nextFeeds.size !== replica.feedsById.size) {
-    changed += Math.abs(nextFeeds.size - replica.feedsById.size)
-  }
-  replica.feedsById = nextFeeds
+  let skipped = false
+  let pruned = false
 
   const payloadIds = new Set<string>()
-  const dirtyEntries: StoredEntry[] = []
+  const dirtyEntries = new Map<string, StoredEntry>()
+
   for (const row of payload.entries) {
     payloadIds.add(row.uuid)
-    if (pendingIds.has(row.uuid)) continue // queued mid-pull — server flag is stale
+    if (pendingIds.has(row.uuid)) {
+      skipped = true // queued mid-pull — server flag is stale
+      continue
+    }
     const next: StoredEntry = {
       id: row.uuid,
       uuid: row.uuid,
@@ -503,7 +518,7 @@ async function applyPull(payload: SyncPayload, pendingIds: Set<string>): Promise
     const prev = replica.entriesById.get(next.id)
     if (prev && sameEntry(prev, next)) continue
     replica.entriesById.set(next.id, next)
-    dirtyEntries.push(next)
+    dirtyEntries.set(next.id, next)
     changed++
   }
   // a full snapshot also reveals server-side shrinkage — prune, but never
@@ -512,16 +527,76 @@ async function applyPull(payload: SyncPayload, pendingIds: Set<string>): Promise
     for (const id of [...replica.entriesById.keys()]) {
       if (!payloadIds.has(id) && !pendingIds.has(id)) {
         replica.entriesById.delete(id)
+        pruned = true
         changed++
       }
     }
   }
-  sortedCache = null
 
-  if (dirtyEntries.length > 0) await db.putEntries(dirtyEntries)
+  // cross-device read changes (empty on full snapshots — rows carry their
+  // flags). Pending local ops win here too: the outbox re-asserts the flag.
+  for (const ch of payload.readChanges ?? []) {
+    if (pendingIds.has(ch.uuid)) {
+      skipped = true
+      continue
+    }
+    const e = replica.entriesById.get(ch.uuid)
+    if (!e || e.read === ch.read) continue
+    const next = { ...e, read: ch.read }
+    replica.entriesById.set(next.id, next)
+    dirtyEntries.set(next.id, next)
+    changed++
+  }
+
+  if (dirtyEntries.size > 0) await db.putEntries([...dirtyEntries.values()])
+
+  // feeds: wholesale replace — subscriptions can vanish server-side. Counts
+  // ride from the server EXCEPT while local ops are pending: the server
+  // doesn't know them, so trusting its numbers would flicker the sidebar's
+  // unread badges backwards — recompute from the replica instead.
+  const recount = pendingIds.size > 0
+  const nextFeeds = new Map<string, StoredFeed>()
+  const dirtyFeeds: StoredFeed[] = []
+  for (const f of payload.feeds) {
+    let total = f.total
+    let unread = f.unread
+    if (recount) {
+      total = 0
+      unread = 0
+      for (const e of replica.entriesById.values()) {
+        if (e.feed !== f.xmlUrl) continue
+        total++
+        if (!e.read) unread++
+      }
+    }
+    const next: StoredFeed = {
+      id: f.xmlUrl,
+      uuid: f.uuid,
+      xmlUrl: f.xmlUrl,
+      title: f.title,
+      htmlUrl: f.htmlUrl,
+      categories: [...f.categories],
+      total,
+      unread,
+    }
+    nextFeeds.set(next.id, next)
+    const prev = replica.feedsById.get(next.id)
+    if (!prev || !sameFeed(prev, next)) {
+      changed++
+      dirtyFeeds.push(next)
+    }
+  }
+  if (nextFeeds.size !== replica.feedsById.size) {
+    changed += Math.abs(nextFeeds.size - replica.feedsById.size)
+  }
+  replica.feedsById = nextFeeds
+
+  // invalidate the sorted view only when entry rows actually moved — a
+  // zero-change pull keeps the cache hot
+  if (dirtyEntries.size > 0 || pruned) sortedCache = null
+
   if (dirtyFeeds.length > 0) await db.putFeeds(dirtyFeeds)
-  await db.setMeta('lastSyncAt', payload.serverTime)
-  return changed
+  return { changed, skipped }
 }
 
 // --- lifecycle triggers (Layer 5) -------------------------------------------
@@ -533,7 +608,7 @@ function registerListeners(): void {
   window.addEventListener('offline', onOfflineEvent)
   window.addEventListener('focus', onFocusEvent)
   document.addEventListener('visibilitychange', onVisibilityEvent)
-  setInterval(() => void pullSync(), PULL_INTERVAL_MS)
+  pullTimer = setInterval(() => void pullSync(), PULL_INTERVAL_MS)
 }
 
 function onOnlineEvent(): void {
@@ -597,10 +672,15 @@ export async function retryQuarantined(): Promise<void> {
   void drainOutbox()
 }
 
-/** Hide the quarantine banner (ops stay parked until retried). */
-export function dismissQuarantine(): void {
+/** Hide the quarantine banner (ops stay parked until retried). The parked
+ *  optimistic marks can never reach the server, so drop the sync cursor —
+ *  the next pull is a full resync that converges the replica to server
+ *  truth. */
+export async function dismissQuarantine(): Promise<void> {
+  const store = db ?? (await whenOfflineReady(), db)
   quarantineDismissed = true
   emit()
+  await store?.setMeta('lastSyncAt', undefined)
 }
 
 // --- test + tooling surface ----------------------------------------------------
@@ -613,6 +693,10 @@ export async function __resetOfflineForTests(): Promise<void> {
     window.removeEventListener('focus', onFocusEvent)
     document.removeEventListener('visibilitychange', onVisibilityEvent)
     listenersRegistered = false
+  }
+  if (pullTimer !== null) {
+    clearInterval(pullTimer) // the 60s pull interval must not outlive the test
+    pullTimer = null
   }
   db = null
   replica = { hydrated: false, feedsById: new Map(), entriesById: new Map() }

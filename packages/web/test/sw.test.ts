@@ -49,7 +49,7 @@ describe('manifestHash', () => {
 
 describe('public/sw.js — offline-first machinery', () => {
   it('bumps the version and precaches from the build manifest', () => {
-    expect(SW_SOURCE).toContain("const VERSION = 'v2'")
+    expect(SW_SOURCE).toContain("const VERSION = 'v3'")
     expect(SW_SOURCE).toContain('/precache-manifest.json')
     expect(SW_SOURCE).toContain('Promise.allSettled')
     expect(SW_SOURCE).toContain('cache: \'no-store\'')
@@ -60,17 +60,39 @@ describe('public/sw.js — offline-first machinery', () => {
     expect(SW_SOURCE).toContain('navigationRace')
   })
 
+  it('falls back to the cached shell on a non-OK navigation (deploy 502/503)', () => {
+    // navigationRace: a non-OK network answer loses the race to the cache
+    expect(SW_SOURCE).toContain('return { res }')
+    expect(SW_SOURCE).toContain('deploy 502/503')
+    expect(SW_SOURCE).toContain('lose the race so the cached app paints')
+    // networkFirstNavigation: only a 200 wins; errors fall through to the shell
+    expect(SW_SOURCE).toContain('fresh && fresh.ok && !isLoginPageOrRedirect(fresh)')
+  })
+
   it('carries the access-poisoning guard on every cache write', () => {
     expect(SW_SOURCE).toContain('function isLoginPageOrRedirect')
     for (const marker of ['opaqueredirect', 'res.status === 0', 'res.redirected', 'startsWith(\'/cdn-cgi/\')']) {
       expect(SW_SOURCE).toContain(marker)
     }
-    // guard is consulted before every cache.put in the file
-    const putSites = SW_SOURCE.split('cache.put(').length - 1
-    const guardedSites = SW_SOURCE.split('isLoginPageOrRedirect(').length - 1
-    expect(guardedSites).toBeGreaterThanOrEqual(putSites)
+    // guard is consulted around every real cache.put/runtime.put call
+    // (comment mentions of cache.put() don't count as call sites)
+    const putCallLines = SW_SOURCE.split('\n').filter(
+      (l) => {
+        const t = l.trim()
+        return /\b(?:cache|runtime)\w*\.put\(/.test(l) && !t.startsWith('*') && !t.startsWith('/*') && !t.startsWith('//')
+      },
+    )
+    expect(putCallLines.length).toBe(5) // precache, nav race, nav network-first, cacheFirst ×2
+    const guardSites = SW_SOURCE.split('isLoginPageOrRedirect(').length - 1
+    expect(guardSites).toBeGreaterThanOrEqual(putCallLines.length)
     // a dead-session navigation answers with the baked login redirect
     expect(SW_SOURCE).toContain('loginRedirect(req)')
+  })
+
+  it('never cache.put()s a HEAD fetch (background refresh would throw → 504)', () => {
+    // both cacheFirst write sites are gated on GET
+    expect(SW_SOURCE.match(/req\.method === 'GET' && res/g)?.length).toBe(2)
+    expect(SW_SOURCE).toContain("req.method === 'GET'")
   })
 
   it('keeps /api, /health and /cdn-cgi network-only', () => {

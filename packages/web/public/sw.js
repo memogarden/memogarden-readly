@@ -12,9 +12,12 @@
  * - Navigations race the cached shell against the network (NAV_RACE_MS 300):
  *   the shell paints fast on flaky/offline cold starts, fresh deploys still
  *   win when the network answers quickly, and the background continuation
- *   refreshes the cached shell. The dead-session signature (edge 302 to the
- *   Access login) is answered with a SYNTHETIC redirect to the baked login
- *   URL — a rejected respondWith shows Chromium's bare net::ERR_FAILED.
+ *   refreshes the cached shell. A non-OK network answer (tunnel 502/503
+ *   mid-deploy) NEVER wins the race or the network-first path while a valid
+ *   cached shell exists — the cached app beats an error page. The
+ *   dead-session signature (edge 302 to the Access login) is answered with a
+ *   SYNTHETIC redirect to the baked login URL — a rejected respondWith shows
+ *   Chromium's bare net::ERR_FAILED.
  * - isLoginPageOrRedirect() poisons NOTHING: an opaqueredirect/status 0/
  *   redirected/cross-origin/cdn-cgi response is never cache.put()'n — caching
  *   the login page once would serve it offline forever. On a navigation that
@@ -22,14 +25,16 @@
  *   independently re-probes /health and keeps offline reading alive.
  * - Static assets (content-hashed assets/, icons, manifest) are cache-first
  *   with a guarded background refresh into the RUNTIME cache, matched FIRST
- *   so a refreshed copy wins over the install-day precache.
+ *   so a refreshed copy wins over the install-day precache. Only GET
+ *   responses are ever cache.put()'n — a HEAD fetch would throw (request/
+ *   response method mismatch) and surface as a synthetic 504.
  *
  * The build appends `// build: <hash12>` of precache-manifest.json below —
  * byte-different worker on every content change → guaranteed re-install and
  * re-precache of the new hashed chunks. Bump VERSION when the shell strategy
  * or manifest shape changes so installed profiles clear old caches.
  */
-const VERSION = 'v2'
+const VERSION = 'v3'
 const SHELL_CACHE = `readly-shell-${VERSION}`
 const RUNTIME_CACHE = `readly-runtime-${VERSION}`
 const SHELL_URL = '/'
@@ -168,8 +173,11 @@ async function navigationRace(req) {
       if (res.ok) {
         const cache = await caches.open(SHELL_CACHE)
         await cache.put(SHELL_URL, res.clone())
+        return { res }
       }
-      return { res }
+      // deploy 502/503 (or any non-OK answer): no better than the cached
+      // shell — lose the race so the cached app paints instead
+      return null
     })
     .catch(() => null)
 
@@ -180,9 +188,11 @@ async function navigationRace(req) {
 }
 
 /** No cached shell (first install mid-flight): network-first with the full
- *  dead-session probes; the cached shell answers only when genuinely
- *  offline — never when the Access session is dead (that answer would hide
- *  the login page forever). */
+ *  dead-session probes. Only a 200 wins; a non-OK answer (tunnel 502/503
+ *  mid-deploy) falls through to the cached shell / offline page instead of
+ *  being painted. The cached shell answers only when the network failed or
+ *  answered with an error — never when the Access session is dead (that
+ *  answer would hide the login page forever). */
 async function networkFirstNavigation(req) {
   let fresh = null
   try {
@@ -190,14 +200,13 @@ async function networkFirstNavigation(req) {
   } catch {
     fresh = null
   }
-  if (fresh && !isLoginPageOrRedirect(fresh)) {
-    if (fresh.ok) {
-      const cache = await caches.open(SHELL_CACHE)
-      await cache.put(SHELL_URL, fresh.clone())
-    }
+  if (fresh && fresh.ok && !isLoginPageOrRedirect(fresh)) {
+    const cache = await caches.open(SHELL_CACHE)
+    await cache.put(SHELL_URL, fresh.clone())
     return fresh
   }
-  // network error or the dead-session signature — probe once to tell them apart
+  // network error, deploy 5xx, or the dead-session signature — probe once to
+  // tell a dead session apart from an outage
   try {
     const probe = await fetch(req, { redirect: 'manual', cache: 'no-store' })
     if (isAuthRedirect(probe)) return loginRedirect(req)
@@ -213,21 +222,23 @@ async function networkFirstNavigation(req) {
 }
 
 /** Cache-first with guarded background refresh; RUNTIME cache matched first
- *  so a refreshed copy beats an aging precache entry. */
+ *  so a refreshed copy beats an aging precache entry. Only GET is ever
+ *  cache.put()'n — cache.put() with a HEAD request throws, which would turn
+ *  a background refresh into a synthetic 504. */
 async function cacheFirst(req) {
   const runtime = await caches.open(RUNTIME_CACHE)
   const cached = (await runtime.match(req)) ?? (await caches.match(req))
   if (cached) {
     fetch(req)
       .then(async (res) => {
-        if (res && res.ok && !isLoginPageOrRedirect(res)) await runtime.put(req, res)
+        if (req.method === 'GET' && res && res.ok && !isLoginPageOrRedirect(res)) await runtime.put(req, res)
       })
       .catch(() => {})
     return cached
   }
   try {
     const res = await fetch(req)
-    if (res.ok && !isLoginPageOrRedirect(res)) await runtime.put(req, res.clone())
+    if (req.method === 'GET' && res.ok && !isLoginPageOrRedirect(res)) await runtime.put(req, res.clone())
     return res
   } catch {
     return new Response('', { status: 504 })

@@ -27,8 +27,8 @@ vi.mock('../src/lib/api.js', async (importOriginal) => {
 })
 
 import { api } from '../src/lib/api.js'
-import { useEntries, useFeeds, useMarkAllRead, useMarkRead } from '../src/lib/hooks.js'
-import { drainOutbox, getOfflineSnapshot } from '../src/lib/offline.js'
+import { useEntries, useEntry, useFeeds, useMarkAllRead, useMarkRead } from '../src/lib/hooks.js'
+import { __dbForTests, drainOutbox, getOfflineSnapshot, replicaEntryDetail } from '../src/lib/offline.js'
 import { entry, feed, freshOffline, settle, setOnline } from './offline-helpers.js'
 
 function wrapper(qc: QueryClient) {
@@ -127,5 +127,61 @@ describe('useMarkAllRead', () => {
     await settle()
     expect(api.markRead).toHaveBeenCalledWith(['u0', 'u1'])
     expect(getOfflineSnapshot().pending).toBe(0)
+  })
+})
+
+describe('optimistic detail patch (S2/S6)', () => {
+  it('patches the FLAT EntryDetail cache for open articles (no {entry:...} wrapper)', async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    // access `data` during render so the observer tracks it (the reader
+    // component renders entry.read the same way)
+    const { result } = renderHook(
+      () => {
+        const detail = useEntry('u0')
+        const markRead = useMarkRead()
+        return { read: detail.data?.read, markRead }
+      },
+      { wrapper: wrapper(qc) },
+    )
+
+    await waitFor(() => expect(result.current.read).toBe(false))
+    // useEntry stores the bare replicaEntryDetail payload — a flat EntryDetail
+    expect(qc.getQueryData(['entry', 'u0'])).toMatchObject({
+      uuid: 'u0',
+      read: false,
+      description: expect.stringContaining('body of u0'),
+    })
+
+    await act(() => result.current.markRead.mutateAsync(['u0']))
+    // the onMutate patch flipped `read` on the flat object itself
+    await waitFor(() => expect(result.current.read).toBe(true))
+    expect(qc.getQueryData(['entry', 'u0'])).toMatchObject({ uuid: 'u0', read: true })
+    expect(qc.getQueryData(['entry', 'u0'])).not.toHaveProperty('entry')
+  })
+
+  it('rolls the optimistic patches back when the outbox enqueue fails', async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const invalidate = vi.spyOn(qc, 'invalidateQueries').mockResolvedValue()
+    const db = __dbForTests() as import('../src/lib/offline-db.js').OfflineBackend
+    const enqueueSpy = vi.spyOn(db, 'enqueueOp').mockRejectedValueOnce(new Error('idb full'))
+
+    const { result } = renderHook(() => ({ detail: useEntry('u0'), markRead: useMarkRead() }), {
+      wrapper: wrapper(qc),
+    })
+    await waitFor(() => expect(result.current.detail.data).toBeDefined())
+
+    await act(async () => {
+      await expect(result.current.markRead.mutateAsync(['u0'])).rejects.toThrow('idb full')
+    })
+    expect(enqueueSpy).toHaveBeenCalled()
+    // onError re-derives every patched cache family from the (untouched)
+    // replica — no ghost optimism survives
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ['entry'] })
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ['entries'] })
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ['feeds'] })
+    // and the op never reached the outbox
+    expect((await db.getAllOps())).toHaveLength(0)
+    // the replica kept its pre-mutation truth
+    expect(replicaEntryDetail('u0')?.read).toBe(false)
   })
 })

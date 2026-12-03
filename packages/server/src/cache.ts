@@ -37,6 +37,11 @@ export interface ReadlyEntry {
    *  honest incremental-sync cursor (canonicalAt can be decades old when a
    *  feed backfills). */
   realizedAt: string
+  /** When THIS process absorbed the row into the cache. The incremental-sync
+   *  cursor keys on this, not realizedAt: a row can be absorbed long after it
+   *  was realized (MemoGarden sweeps hourly, readly tops up every 5 min), and
+   *  a cursor that outruns absorption would skip such rows forever. */
+  absorbedAt: string
   description: string
   contentType: string
 }
@@ -83,9 +88,17 @@ function timestampOf(value: unknown): number {
 }
 
 /** Incremental-sync cursor for a row: realization time (always fresh per
- *  row), falling back to canonical time. */
+ *  row), falling back to canonical time. Legacy: /api/sync now keys on
+ *  absorbedAt (see ReadlyEntry.absorbedAt) — kept for callers/tests that
+ *  reason about realization order. */
 export function syncTimestampOf(e: ReadlyEntry): number {
   return timestampOf(e.realizedAt) || timestampOf(e.canonicalAt)
+}
+
+/** Absorption time as epoch ms — the /api/sync incremental filter compares
+ *  on this. */
+export function absorbedMsOf(e: ReadlyEntry): number {
+  return timestampOf(e.absorbedAt)
 }
 
 /** Parse one Subscription fact. Rows without xml_url — e.g. the import's
@@ -113,6 +126,13 @@ export class EntryCache {
   feeds: Map<string, ReadlyFeed> = new Map()
   private ordered: ReadlyEntry[] = []
   private syncInFlight: Promise<SyncStats> | null = null
+  /** Wall clock, injectable so tests can rehearse late absorption and
+   *  same-ms cursor edges deterministically. */
+  private readonly now: () => number
+
+  constructor(now: () => number = Date.now) {
+    this.now = now
+  }
 
   /** Entries sorted canonical_at desc (published → updated → realized_at). */
   get list(): readonly ReadlyEntry[] {
@@ -194,6 +214,7 @@ export class EntryCache {
       canonicalAt:
         (typeof row.canonical_at === 'string' && row.canonical_at) || published || row.realized_at || '',
       realizedAt: (typeof row.realized_at === 'string' && row.realized_at) || row.canonical_at || '',
+      absorbedAt: new Date(this.now()).toISOString(),
       description,
       contentType: typeof row.data.content_type === 'string' ? row.data.content_type : 'text/html',
     })

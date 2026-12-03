@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { EntryCache, entryKey, snippetFrom, type ReadlyEntry } from '../src/cache.js'
+import { absorbedMsOf, EntryCache, entryKey, snippetFrom, syncTimestampOf, type ReadlyEntry } from '../src/cache.js'
 import type { MemoFactRow, MemoSource, QueryPage } from '../src/memo.js'
 
 function entryRow(overrides: Partial<MemoFactRow> & { uuid: string }): MemoFactRow {
@@ -168,5 +168,56 @@ describe('ReadlyEntry shape', () => {
     const e2 = cache.entries.get('e2') as ReadlyEntry
     expect(e1.canonicalAt).toBe('2026-11-10T00:00:00+00:00')
     expect(e2.canonicalAt).toBe('2026-11-11T00:00:00+00:00')
+  })
+
+  it('stamps absorbedAt from the injected clock', async () => {
+    let t = 1_000_000
+    const cache = new EntryCache(() => t)
+    await cache.sync(fakeMemo([entryRow({ uuid: 'e1' })], 100))
+    expect(cache.entries.get('e1')?.absorbedAt).toBe(new Date(1_000_000).toISOString())
+    t = 2_000_000
+    await cache.sync(fakeMemo([entryRow({ uuid: 'e2' }), entryRow({ uuid: 'e1' })], 100))
+    expect(cache.entries.get('e2')?.absorbedAt).toBe(new Date(2_000_000).toISOString())
+    expect(cache.entries.get('e1')?.absorbedAt).toBe(new Date(1_000_000).toISOString()) // kept, not re-stamped
+  })
+})
+
+describe('incremental-sync cursor (absorbedAt + overlap)', () => {
+  /** The exact predicate GET /api/sync applies, with the 60s overlap margin. */
+  const kept = (rows: ReadlyEntry[], sinceMs: number, overlapMs = 60_000) =>
+    rows.filter((e) => absorbedMsOf(e) >= sinceMs - overlapMs).map((e) => e.uuid)
+
+  it('never misses a late-absorbed row (realized long before the cursor)', async () => {
+    let t = Date.parse('2026-12-04T10:00:00.000Z')
+    const cache = new EntryCache(() => t)
+
+    // boot: a row absorbed at t0; the client pulls and its cursor becomes t0
+    const old = entryRow({ uuid: 'old', realized_at: '2026-11-01T00:00:00+00:00' })
+    await cache.sync(fakeMemo([old], 100))
+    const cursor = t
+
+    // MemoGarden realized a fact BEFORE the cursor (hourly sweep, readly's
+    // 5-min top-up absorbs it two minutes later) — absorption lags the cursor
+    t += 120_000
+    const late = entryRow({ uuid: 'late', realized_at: '2026-12-04T09:55:00.000Z' })
+    await cache.sync(fakeMemo([late, old], 100))
+    expect(cache.entries.has('late')).toBe(true)
+
+    // realizedAt-keyed filtering (the old bug) would skip it forever…
+    expect(syncTimestampOf(cache.entries.get('late')!)).toBeLessThan(cursor)
+    // …the absorbedAt + overlap predicate delivers it
+    expect(kept(cache.list, cursor)).toContain('late')
+  })
+
+  it('same-ms timestamps are never skipped (inclusive comparison)', async () => {
+    const t = Date.parse('2026-12-04T10:00:00.000Z')
+    const cache = new EntryCache(() => t)
+    await cache.sync(fakeMemo([entryRow({ uuid: 'a' }), entryRow({ uuid: 'b' })], 100))
+    // rows absorbed at exactly t; a pull handled at exactly t (cursor = t)
+    // must still deliver them, and a later pull from the same cursor must
+    // re-deliver (clients dedupe identical rows into zero dirty writes)
+    const keptRows = kept(cache.list, t)
+    expect(keptRows).toEqual(expect.arrayContaining(['a', 'b']))
+    expect(keptRows).toEqual(['a', 'b'])
   })
 })

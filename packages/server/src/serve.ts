@@ -13,7 +13,9 @@
  *   GET  /api/search?q=       — MemoGarden content search mapped onto the cache
  *   GET  /api/sync            — offline-replica pull: feeds + FULL entries
  *                               (?since=<iso> for an incremental slice keyed
- *                               on realization time; default = full snapshot)
+ *                               on absorption time, with a 60s overlap margin,
+ *                               plus cross-device readChanges; default = full
+ *                               snapshot)
  *   POST /api/sync            — force a cache refresh
  */
 
@@ -21,7 +23,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { promises as fs } from 'node:fs'
 import * as path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { EntryCache, syncTimestampOf, type ReadlyEntry, type ReadlyFeed } from './cache.js'
+import { absorbedMsOf, EntryCache, type ReadlyEntry, type ReadlyFeed } from './cache.js'
 import { MemoClient, type MemoSource } from './memo.js'
 import { ReadStateStore } from './state.js'
 import { VERSION } from './version.js'
@@ -34,6 +36,12 @@ export const DEFAULT_DATA_DIR =
 /** MemoGarden sweeps hourly; a 5-minute cache top-up keeps readly current
  *  without leaning on the API between sweeps. */
 const SYNC_INTERVAL_MS = 5 * 60_000
+
+/** How far an incremental /api/sync reaches back past the client's cursor.
+ *  Clients dedupe identical rows for free (zero dirty writes), so generous
+ *  overlap is cheap insurance against same-ms cursor collisions and rows
+ *  absorbed between the cursor being written and the filter running. */
+const SYNC_OVERLAP_MS = 60_000
 
 const MAX_BODY_BYTES = 1_000_000
 
@@ -251,27 +259,51 @@ export async function startServe(opts: ServeOptions = {}): Promise<ServeHandle> 
 
       if (req.method === 'GET' && url.pathname === '/api/sync') {
         // Offline-replica pull. Full snapshot by default; ?since=<iso> hands
-        // back only rows realized after that instant (entries are immutable
-        // facts, so new == changed). Read flags ride on every row.
+        // back an incremental slice + read-state changes:
+        //   entries     — rows ABSORBED after `since - 60s` (absorption time,
+        //                 not realization time: a row can land in the cache
+        //                 minutes after MemoGarden realized it, and a cursor
+        //                 that outruns absorption would skip it forever).
+        //                 Inclusive comparison + the overlap margin make
+        //                 same-ms timestamps safe; clients dedupe identical
+        //                 rows into zero dirty writes.
+        //   readChanges — read/unread toggles (keyed by uuid) recorded after
+        //                 the same overlap instant, so device B learns device
+        //                 A's marks even when no new entries arrived.
+        // syncCursor is the server time captured BEFORE any of this — the
+        // next pull's `since`. Anything absorbed later carries absorbedAt >
+        // cursor, so it is guaranteed to ride the next slice.
+        const serverTime = new Date().toISOString()
         const sinceRaw = url.searchParams.get('since')
         const sinceMs = sinceRaw ? Date.parse(sinceRaw) : NaN
         const since = Number.isNaN(sinceMs) ? null : sinceMs
+        const overlapSince = since === null ? null : since - SYNC_OVERLAP_MS
         const { feeds, unread } = computeFeeds()
         const entries = cache.list
-          .filter((e) => since === null || syncTimestampOf(e) > since)
+          .filter((e) => overlapSince === null || absorbedMsOf(e) >= overlapSince)
           .map((e) => ({
             ...trimEntry(e, state.isRead(e.key)),
             description: e.description,
             contentType: e.contentType,
           }))
+        const readChanges: Array<{ uuid: string; read: boolean }> = []
+        if (overlapSince !== null) {
+          const uuidByKey = new Map(cache.list.map((e) => [e.key, e.uuid]))
+          for (const ch of state.changesSince(overlapSince)) {
+            const uuid = uuidByKey.get(ch.key)
+            if (uuid) readChanges.push({ uuid, read: ch.read })
+          }
+        }
         return json(res, 200, {
           ok: true,
           version: VERSION,
-          serverTime: new Date().toISOString(),
+          serverTime,
+          syncCursor: serverTime,
           reset: since === null,
           feeds,
           totals: { feeds: feeds.length, entries: cache.entries.size, unread },
           entries,
+          readChanges,
         })
       }
 

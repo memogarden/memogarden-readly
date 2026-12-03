@@ -54,14 +54,20 @@ export interface EntryDetail extends EntryRow {
 
 /** GET /api/sync — offline-replica pull: feeds + FULL entries (bodies), with
  *  read flags on every row. `reset` is true when this was a full snapshot
- *  (no `since` cursor) as opposed to an incremental slice. */
+ *  (no `since` cursor) as opposed to an incremental slice. `syncCursor` is
+ *  the instant the next pull should pass as `since` (server-side it is
+ *  captured before the slice is computed); `readChanges` carries cross-device
+ *  read/unread toggles (empty on full snapshots — rows already carry their
+ *  flags). */
 export interface SyncPayload {
   version: string
   serverTime: string
+  syncCursor?: string
   reset: boolean
   feeds: Feed[]
   totals: { feeds: number; entries: number; unread: number }
   entries: EntryDetail[]
+  readChanges?: Array<{ uuid: string; read: boolean }>
 }
 
 export interface EntriesParams {

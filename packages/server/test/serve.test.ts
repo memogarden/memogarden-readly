@@ -217,21 +217,26 @@ describe('readly serve over HTTP', () => {
     expect(body.entries[2].read).toBe(false)
   })
 
-  it('supports ?since= incremental slices keyed on realization time', async () => {
-    const full = (await (await fetch(`${base}/api/sync`)).json()) as { serverTime: string; entries: unknown[] }
-    // nothing realized after "now" → empty slice, but not a reset snapshot
-    const res = await fetch(`${base}/api/sync?since=${encodeURIComponent(full.serverTime)}`)
-    const body = (await res.json()) as { reset: boolean; entries: string[] }
-    expect(body.reset).toBe(false)
-    expect(body.entries).toEqual([])
+  it('supports ?since= incremental slices keyed on absorption time with a 60s overlap', async () => {
+    const full = (await (await fetch(`${base}/api/sync`)).json()) as { serverTime: string; syncCursor: string; entries: unknown[] }
+    expect(full.syncCursor).toBe(full.serverTime)
 
-    // a cutoff before the newest entry yields just the newer rows
-    const past = (await (await fetch(`${base}/api/sync`)).json()) as { entries: Array<{ uuid: string }> }
-    void past
-    const early = await fetch(`${base}/api/sync?since=2026-11-02T12:00:00%2B00:00`)
-    const earlyBody = (await early.json()) as { reset: boolean; entries: Array<{ uuid: string }> }
-    expect(earlyBody.reset).toBe(false)
-    expect(earlyBody.entries.map((e) => e.uuid)).toEqual(['e3'])
+    // a cursor from the current minute: rows absorbed seconds ago (boot) sit
+    // inside the 60s overlap window and ride again — clients dedupe identical
+    // rows into zero dirty writes
+    const res = await fetch(`${base}/api/sync?since=${encodeURIComponent(full.serverTime)}`)
+    const body = (await res.json()) as { reset: boolean; entries: Array<{ uuid: string }> }
+    expect(body.reset).toBe(false)
+    expect(body.entries.map((e) => e.uuid)).toEqual(['e3', 'e2', 'e1'])
+
+    // a cursor one hour in the future: even the boot-time absorption is
+    // outside (future − 60s) → a genuinely empty, non-reset slice
+    const future = new Date(Date.parse(full.serverTime) + 60 * 60_000).toISOString()
+    const empty = await fetch(`${base}/api/sync?since=${encodeURIComponent(future)}`)
+    const emptyBody = (await empty.json()) as { reset: boolean; entries: unknown[]; readChanges: unknown[] }
+    expect(emptyBody.reset).toBe(false)
+    expect(emptyBody.entries).toEqual([])
+    expect(emptyBody.readChanges).toEqual([])
   })
 
   it('keeps POST /api/sync as the cache-refresh trigger (backwards compat)', async () => {
@@ -248,5 +253,30 @@ describe('readly serve over HTTP', () => {
     expect(res.status).toBe(503)
     const body = (await res.json()) as { error: string }
     expect(body.error).toContain('web bundle not found')
+  })
+
+  it('propagates cross-device read changes via ?since= readChanges (M1)', async () => {
+    // device B takes a cursor BEFORE device A acts — no new entries arrive,
+    // only a read toggle on an existing entry
+    const before = (await (await fetch(`${base}/api/sync`)).json()) as { serverTime: string }
+
+    // device A marks an existing entry read
+    const mark = await fetch(`${base}/api/read`, { method: 'POST', body: JSON.stringify({ uuids: ['e1'] }) })
+    expect(((await mark.json()) as { marked: number }).marked).toBe(1)
+
+    // device B's incremental pull carries the toggle without any fresh row
+    const res = await fetch(`${base}/api/sync?since=${encodeURIComponent(before.serverTime)}`)
+    const body = (await res.json()) as {
+      reset: boolean
+      entries: Array<{ uuid: string; read: boolean }>
+      readChanges: Array<{ uuid: string; read: boolean }>
+      totals: { unread: number }
+    }
+    expect(body.reset).toBe(false)
+    expect(body.readChanges).toEqual(expect.arrayContaining([{ uuid: 'e1', read: true }]))
+    // rows inside the overlap window carry the consistent flag too
+    const e1 = body.entries.find((e) => e.uuid === 'e1')
+    expect(e1?.read).toBe(true)
+    expect(body.totals.unread).toBe(1) // only e3 remains unread
   })
 })

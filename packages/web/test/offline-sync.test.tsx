@@ -8,6 +8,7 @@ import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
 
 const hoisted = vi.hoisted(() => ({
   shared: null as null | { __clearForTests(): Promise<void> },
+  failNextOpen: false,
 }))
 
 vi.mock('../src/lib/api.js', async (importOriginal) => {
@@ -32,7 +33,16 @@ vi.mock('../src/lib/api.js', async (importOriginal) => {
 vi.mock('../src/lib/offline-db.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/lib/offline-db.js')>()
   hoisted.shared ??= new actual.MemoryBackend() as unknown as { __clearForTests(): Promise<void> }
-  return { ...actual, openOfflineDb: async () => hoisted.shared! }
+  return {
+    ...actual,
+    openOfflineDb: async () => {
+      if (hoisted.failNextOpen) {
+        hoisted.failNextOpen = false
+        throw new Error('idb wedged')
+      }
+      return hoisted.shared!
+    },
+  }
 })
 
 import { ApiError, api, type SyncPayload } from '../src/lib/api.js'
@@ -73,6 +83,7 @@ beforeEach(async () => {
       throw new TypeError('Failed to fetch')
     }),
   )
+  hoisted.failNextOpen = false
   await sharedDb().__clearForTests()
   await __resetOfflineForTests()
   setOnline(true)
@@ -367,7 +378,145 @@ describe('Layer 4 — pull coordination', () => {
     await pullSync()
     expect(replicaEntries({ limit: 100, offset: 0 }).total).toBe(2)
     expect(replicaFeedsPayload().feeds).toHaveLength(1)
+  })
+
+  it('treats a booting 503 pull quietly (no sync-error chip)', async () => {
+    await freshOffline(seededFeeds(), seededEntries())
+    vi.mocked(api.pull).mockRejectedValueOnce(new ApiError('booting', 503, 'booting'))
+    await pullSync()
+    expect(getOfflineSnapshot().status).toBe('idle') // quiet — server is just booting
+
+    // a real failure still surfaces the error chip
+    vi.mocked(api.pull).mockRejectedValueOnce(new ApiError('tunnel down', 502, 'memo_error'))
+    await pullSync()
     expect(getOfflineSnapshot().status).toBe('error')
+  })
+})
+
+describe('cross-device read-state sync (M1)', () => {
+  it('applies readChanges to the replica, IDB rows, and unread counts', async () => {
+    await freshOffline(seededFeeds(), seededEntries())
+    const listener = vi.fn()
+    setPullListener(listener)
+    vi.mocked(api.pull).mockResolvedValue(
+      syncPayload({
+        feeds: [feed({ total: 2, unread: 1 })],
+        totals: { feeds: 1, entries: 2, unread: 1 },
+        entries: [entry('a'), entry('b')], // no content changes in this slice
+        readChanges: [{ uuid: 'b', read: true }], // device A marked b read
+        serverTime: '2026-12-04T12:00:00.000Z',
+      }),
+    )
+
+    await pullSync()
+    expect(replicaEntryDetail('b')?.read).toBe(true)
+    expect(replicaEntryDetail('a')?.read).toBe(false)
+    expect(replicaFeedsPayload().totals).toMatchObject({ entries: 2, unread: 1 })
+    expect(listener).toHaveBeenCalledTimes(1) // a read-flag flip invalidates
+    const rows = await outboxEntries()
+    expect(rows.find((r) => r.id === 'b')?.read).toBe(true) // dirty row landed in IDB
+  })
+
+  it('stores syncCursor (not raw serverTime) as the next pull cursor', async () => {
+    await freshOffline(seededFeeds(), seededEntries())
+    vi.mocked(api.pull).mockResolvedValue(
+      syncPayload({
+        feeds: seededFeeds(),
+        entries: seededEntries(),
+        serverTime: '2026-12-04T12:00:00.000Z',
+        syncCursor: '2026-12-04T11:59:59.000Z', // captured before the slice
+      }),
+    )
+    await pullSync()
+    expect(await sharedDb().getMeta('lastSyncAt')).toBe('2026-12-04T11:59:59.000Z')
+  })
+
+  it('protects readChanges for pending ops too (no clobber, no cursor advance)', async () => {
+    await freshOffline(seededFeeds(), seededEntries())
+    await sharedDb().setMeta('lastSyncAt', '2026-12-03T00:00:00.000Z')
+    const pullGate = deferred<SyncPayload>()
+    vi.mocked(api.pull).mockClear().mockImplementation(() => pullGate.promise)
+
+    const pulling = pullSync()
+    await settle()
+    const markGate = deferred<{ marked: number; unknown: number }>()
+    vi.mocked(api.markRead).mockImplementation(() => markGate.promise)
+    void markOffline(true, ['a']) // enqueued mid-pull — server state is stale for 'a'
+    await settle()
+
+    pullGate.resolve(
+      syncPayload({
+        feeds: [feed({ total: 2, unread: 2 })], // stale server counts (knows nothing of the op)
+        entries: [entry('a', { read: false })], // 'a' withheld for the pending op
+        readChanges: [{ uuid: 'b', read: true }], // 'b' is not pending — applies
+        serverTime: '2026-12-04T12:00:00.000Z',
+      }),
+    )
+    await pulling
+
+    expect(replicaEntryDetail('a')?.read).toBe(true) // optimistic state survives
+    expect(replicaEntryDetail('b')?.read).toBe(true) // cross-device change applied
+    // recounted locally: the server's stale counts said 2 unread, but both
+    // entries are read in the replica (a via the pending op, b via readChanges)
+    expect(replicaFeedsPayload().feeds[0]).toMatchObject({ total: 2, unread: 0 })
+    // S1: a skipped row holds the cursor at the pre-pull instant
+    expect(await sharedDb().getMeta('lastSyncAt')).toBe('2026-12-03T00:00:00.000Z')
+
+    // the held cursor makes the next pull re-fetch the withheld window
+    markGate.resolve({ marked: 1, unknown: 0 })
+    await settle()
+    vi.mocked(api.pull).mockClear().mockResolvedValue(
+      syncPayload({ feeds: seededFeeds(), entries: seededEntries() }),
+    )
+    await pullSync()
+    expect(api.pull).toHaveBeenLastCalledWith('2026-12-03T00:00:00.000Z')
+  })
+})
+
+describe('quarantine → cursor reset → full resync (S1)', () => {
+  it('clears the sync cursor when an op is quarantined', async () => {
+    await freshOffline(seededFeeds(), seededEntries())
+    await sharedDb().setMeta('lastSyncAt', '2026-12-03T00:00:00.000Z')
+    vi.mocked(api.markRead).mockRejectedValue(new ApiError('gone', 404, 'not_found'))
+    await markOffline(true, ['a'])
+    await drainOutbox()
+    expect(getOfflineSnapshot().quarantined).toBe(1)
+    expect(await sharedDb().getMeta('lastSyncAt')).toBeUndefined()
+  })
+
+  it('dismissQuarantine clears the cursor too, forcing a full resync pull', async () => {
+    await freshOffline(seededFeeds(), seededEntries())
+    vi.mocked(api.markRead).mockRejectedValue(new ApiError('gone', 404, 'not_found'))
+    await markOffline(true, ['a'])
+    await drainOutbox()
+    await sharedDb().setMeta('lastSyncAt', '2026-12-04T00:00:00.000Z') // a pull happened meanwhile
+    await dismissQuarantine()
+    expect(await sharedDb().getMeta('lastSyncAt')).toBeUndefined()
+
+    vi.mocked(api.pull).mockClear().mockResolvedValue(
+      syncPayload({ feeds: seededFeeds(), entries: seededEntries() }),
+    )
+    await pullSync()
+    expect(api.pull).toHaveBeenLastCalledWith(undefined) // full snapshot, converges 100%
+  })
+})
+
+describe('boot resilience (S4) + test hygiene', () => {
+  it('retries boot after a transient storage failure instead of wedging', async () => {
+    hoisted.failNextOpen = true
+    await expect(initOffline()).rejects.toThrow('idb wedged')
+    // the rejected readyPromise was discarded — the next call boots fresh
+    await initOffline()
+    expect(getOfflineSnapshot().hydrated).toBe(true)
+    expect(replicaEntryDetail('a')).toBeNull() // nothing seeded — clean boot, not a stale half-state
+  })
+
+  it('clears the 60s pull interval on test reset', async () => {
+    await freshOffline(seededFeeds(), seededEntries())
+    const clearSpy = vi.spyOn(globalThis, 'clearInterval')
+    await __resetOfflineForTests()
+    expect(clearSpy).toHaveBeenCalled()
+    clearSpy.mockRestore()
   })
 })
 

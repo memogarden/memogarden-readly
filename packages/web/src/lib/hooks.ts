@@ -7,7 +7,7 @@
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type { InfiniteData } from '@tanstack/react-query'
 import { markOffline, replicaEntries, replicaEntryDetail, replicaFeedsPayload, replicaSearch, whenOfflineReady } from './offline.js'
-import type { EntriesParams, EntryRow, FeedsPayload } from './api.js'
+import type { EntriesParams, EntryDetail, EntryRow, FeedsPayload } from './api.js'
 
 /** What the list pane is showing. */
 export type View =
@@ -93,8 +93,10 @@ export function useEntry(uuid: string | null) {
 }
 
 /** Patch every cached entries list + the detail, optimistically (the instant
- *  UI flip). The replica itself is updated by markOffline; feeds + entries
- *  caches re-derive via the mutation's invalidation. */
+ *  UI flip). The detail cache holds a flat EntryDetail (`useEntry` stores the
+ *  payload of replicaEntryDetail directly). The replica itself is updated by
+ *  markOffline; feeds + entries caches re-derive via the mutation's
+ *  invalidation. */
 function patchReadCaches(qc: ReturnType<typeof useQueryClient>, uuids: string[], read: boolean): void {
   const ids = new Set(uuids)
   qc.setQueriesData<{ pages: EntriesPage[] }>({ queryKey: ['entries'] }, (data) => {
@@ -108,10 +110,19 @@ function patchReadCaches(qc: ReturnType<typeof useQueryClient>, uuids: string[],
     }
   })
   for (const uuid of uuids) {
-    qc.setQueryData<{ entry: EntryRow }>(['entry', uuid], (data) =>
-      data ? { ...data, entry: { ...data.entry, read } } : data,
-    )
+    qc.setQueryData<EntryDetail>(['entry', uuid], (prev) => (prev ? { ...prev, read } : prev))
   }
+}
+
+/** Roll the optimistic UI patches back by re-deriving from the replica: the
+ *  patches touch react-query caches only, and markOffline applies to the
+ *  replica strictly after its IDB enqueue resolves — so if the enqueue
+ *  failed, the replica never changed and a refetch clears the ghost
+ *  optimism. */
+function rollbackReadCaches(qc: ReturnType<typeof useQueryClient>): void {
+  void qc.invalidateQueries({ queryKey: ['feeds'] })
+  void qc.invalidateQueries({ queryKey: ['entries'] })
+  void qc.invalidateQueries({ queryKey: ['entry'] })
 }
 
 export function useMarkRead() {
@@ -124,6 +135,7 @@ export function useMarkRead() {
       void qc.invalidateQueries({ queryKey: ['feeds'] })
       void qc.invalidateQueries({ queryKey: ['entries'] })
     },
+    onError: () => rollbackReadCaches(qc),
   })
 }
 
@@ -137,6 +149,7 @@ export function useMarkUnread() {
       void qc.invalidateQueries({ queryKey: ['feeds'] })
       void qc.invalidateQueries({ queryKey: ['entries'] })
     },
+    onError: () => rollbackReadCaches(qc),
   })
 }
 
