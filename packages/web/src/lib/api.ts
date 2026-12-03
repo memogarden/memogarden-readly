@@ -52,6 +52,24 @@ export interface EntryDetail extends EntryRow {
   contentType: string
 }
 
+/** GET /api/sync — offline-replica pull: feeds + FULL entries (bodies), with
+ *  read flags on every row. `reset` is true when this was a full snapshot
+ *  (no `since` cursor) as opposed to an incremental slice. `syncCursor` is
+ *  the instant the next pull should pass as `since` (server-side it is
+ *  captured before the slice is computed); `readChanges` carries cross-device
+ *  read/unread toggles (empty on full snapshots — rows already carry their
+ *  flags). */
+export interface SyncPayload {
+  version: string
+  serverTime: string
+  syncCursor?: string
+  reset: boolean
+  feeds: Feed[]
+  totals: { feeds: number; entries: number; unread: number }
+  entries: EntryDetail[]
+  readChanges?: Array<{ uuid: string; read: boolean }>
+}
+
 export interface EntriesParams {
   unread?: boolean
   feed?: string
@@ -121,5 +139,9 @@ export const api = {
   markRead: (uuids: string[]) => post<{ marked: number; unknown: number }>('/api/read', { uuids }),
   markUnread: (uuids: string[]) => post<{ marked: number; unknown: number }>('/api/unread', { uuids }),
   search: (q: string) => get<{ entries: EntryRow[]; query: string }>(`/api/search?q=${encodeURIComponent(q)}`),
+  /** Replica pull — full snapshot, or an incremental slice since an ISO
+   *  instant (server keys it on realization time). */
+  pull: (since?: string) =>
+    get<SyncPayload>(`/api/sync${since ? `?since=${encodeURIComponent(since)}` : ''}`),
   sync: () => post<{ ok: true }>('/api/sync', {}),
 }

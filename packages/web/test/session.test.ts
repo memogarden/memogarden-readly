@@ -62,10 +62,7 @@ describe('authSessionDead', () => {
 })
 
 describe('watchForAuthDeath', () => {
-  beforeEach(() => {
-    resetSessionWatch()
-    sessionStorage.clear()
-  })
+  beforeEach(() => resetSessionWatch())
   afterEach(() => {
     resetSessionWatch()
     vi.unstubAllGlobals()
@@ -82,7 +79,9 @@ describe('watchForAuthDeath', () => {
     expect(handler).not.toHaveBeenCalled()
   })
 
-  it('raises the banner and redirects once on a dead session', async () => {
+  it('raises the handler WITHOUT navigating away on a dead session', async () => {
+    // offline-first policy: the session-expired banner + paused sync replace
+    // the old auto-redirect — offline reading must never be yanked away
     vi.stubGlobal(
       'fetch',
       vi.fn(async () => ({ status: 0, type: 'opaqueredirect' })),
@@ -91,35 +90,33 @@ describe('watchForAuthDeath', () => {
     setSessionExpiredHandler(handler)
     const assign = vi.fn()
     const original = window.location
-    // jsdom disallows location writes; swap just for the assertion
     Object.defineProperty(window, 'location', { value: { ...original, assign }, writable: true })
 
     watchForAuthDeath(new TypeError('Failed to fetch'))
     await new Promise((r) => setTimeout(r, 0))
     expect(handler).toHaveBeenCalledTimes(1)
-    expect(assign).toHaveBeenCalledWith(ACCESS_LOGIN_URL)
+    expect(assign).not.toHaveBeenCalled()
 
-    // inside the guard window: banner only, no redirect loop
+    // repeated failures re-raise (banner is idempotent), still no navigation
     watchForAuthDeath(new TypeError('Failed to fetch'))
     await new Promise((r) => setTimeout(r, 0))
-    expect(assign).toHaveBeenCalledTimes(1)
+    expect(assign).not.toHaveBeenCalled()
     expect(handler).toHaveBeenCalledTimes(2)
   })
 
-  it('no redirect when the probe says the server is merely down', async () => {
+  it('raises nothing when the probe says the server is merely down', async () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(async () => ({ status: 200, type: 'default' })),
     )
     const handler = vi.fn()
     setSessionExpiredHandler(handler)
-    const assign = vi.fn()
-    const original = window.location
-    Object.defineProperty(window, 'location', { value: { ...original, assign }, writable: true })
-
     watchForAuthDeath(new TypeError('Failed to fetch'))
     await new Promise((r) => setTimeout(r, 0))
     expect(handler).not.toHaveBeenCalled()
-    expect(assign).not.toHaveBeenCalled()
+  })
+
+  it('the login URL stays available for the banner link (user-initiated only)', () => {
+    expect(ACCESS_LOGIN_URL).toContain('/cdn-cgi/access/login/')
   })
 })

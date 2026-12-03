@@ -1,5 +1,12 @@
 /** Cloudflare Access session recovery — adapted from tada's session.ts, which
- *  survived nine versions of live dead-session failures. */
+ *  survived nine versions of live dead-session failures.
+ *
+ * readly offline-first policy: a dead Access session NEVER yanks the user off
+ * the app. The api layer raises the shared handler; the offline orchestrator
+ * pauses sync (`auth-expired`), keeps offline reading + queued read/unread
+ * toggles alive in IDB, and re-probes /health on focus/visibility/online so
+ * signing in (another tab, or the banner link) clears the pause automatically
+ * and flushes the outbox. */
 
 export interface SessionExpiredHandlers {
   setSessionExpiredHandler(h: (() => void) | null): void
@@ -24,9 +31,9 @@ export function looksLikeAuthRedirect(status: number, type: string): boolean {
 
 /** Cloudflare Access login for this deployment: the APP-domain login page,
  *  which renders credentialless (the edge fills the short-lived meta param
- *  itself). Going here DIRECTLY never touches the service worker, so it works
- *  even when the SW can't pass a dead navigation through. Keep in sync with
- *  ACCESS_LOGIN in public/sw.js. */
+ *  itself). The user only ever goes here by CHOICE — the session-expired
+ *  banner links it; the app never auto-navigates away from offline reading.
+ *  Keep in sync with ACCESS_LOGIN in public/sw.js. */
 export const ACCESS_LOGIN_URL =
   'https://readly.ngjunsiang.me/cdn-cgi/access/login/readly.ngjunsiang.me?kid=43866c67e405980ef9be0df5330c4d5285e9b46bef14212250f4f514038b331a&redirect_url=%2F'
 
@@ -51,31 +58,12 @@ export async function authSessionDead(): Promise<boolean> {
   return dead
 }
 
-const REAUTH_KEY = 'readly.reauth.at'
-const REAUTH_GUARD_MS = 60_000
-
 /** Called from the API layer when a fetch died at the network level. If the
- *  probe says the Access session is dead: raise the banner and auto-redirect
- *  straight to the Access login once — a cross-origin navigation the service
- *  worker never sees. If we already tried within the guard window, only the
- *  banner shows, so the user is never stuck in a reload loop. */
+ *  probe says the Access session is dead: raise the handler — the offline
+ *  orchestrator pauses sync and banners (never auto-redirects). */
 export function watchForAuthDeath(err: unknown): void {
   if (!(err instanceof TypeError)) return // fetch never left the app layer
   void authSessionDead().then((dead) => {
-    if (!dead) return
-    handler?.()
-    let last = 0
-    try {
-      last = Number(sessionStorage.getItem(REAUTH_KEY) ?? 0)
-    } catch {
-      /* storage unavailable — proceed, the guard is best-effort */
-    }
-    if (Date.now() - last <= REAUTH_GUARD_MS) return // banner only, no loop
-    try {
-      sessionStorage.setItem(REAUTH_KEY, String(Date.now()))
-    } catch {
-      /* ignore */
-    }
-    window.location.assign(ACCESS_LOGIN_URL)
+    if (dead) handler?.()
   })
 }

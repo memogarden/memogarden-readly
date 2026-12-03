@@ -63,4 +63,30 @@ describe('ReadStateStore', () => {
     expect(store.size).toBe(0)
     expect(store.isRead('anything')).toBe(false)
   })
+
+  it('changesSince returns current toggles at/after an instant, oldest first (cross-device sync)', () => {
+    const store = ReadStateStore.open(tmpDir())
+    store.mark(['a'], true)
+    const aAt = store.get('a')!.at
+    store.mark(['b'], true)
+    const bAt = store.get('b')!.at
+    store.mark(['a'], false) // latest state of 'a' (one record per key)
+    const aAgainAt = store.get('a')!.at
+    expect(Date.parse(aAgainAt)).toBeGreaterThanOrEqual(Date.parse(bAt))
+
+    // from before the first toggle: every key with its current state,
+    // oldest change first (one row per key — not a change log)
+    const all = store.changesSince(Date.parse(aAt) - 1)
+    expect(all.map((c) => c.key)).toEqual(['a', 'b'])
+    expect(all.map((c) => c.read)).toEqual([false, true])
+
+    // inclusive boundary: a change AT the instant is never skipped (same-ms)
+    expect(store.changesSince(Date.parse(aAt)).map((c) => c.key)).toEqual(['a', 'b'])
+    // 'b' toggled exactly at bAt; 'a' at aAgainAt >= bAt — both ride along
+    expect(store.changesSince(Date.parse(bAt)).map((c) => c.key).sort()).toEqual(['a', 'b'])
+
+    // strictly after the newest change: nothing
+    const newest = Math.max(Date.parse(aAt), Date.parse(bAt), Date.parse(aAgainAt))
+    expect(store.changesSince(newest + 1)).toEqual([])
+  })
 })

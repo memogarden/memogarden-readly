@@ -71,6 +71,20 @@ export class ReadStateStore {
     return changed
   }
 
+  /** All toggles recorded at or after `sinceMs` (epoch ms, inclusive so
+   *  same-ms writes are never skipped), oldest first. Keys are the platform
+   *  identity chain — callers map them onto entry uuids. Backs cross-device
+   *  read-state propagation in GET /api/sync (`readChanges`). */
+  changesSince(sinceMs: number): Array<{ key: string; read: boolean; at: string }> {
+    const out: Array<{ key: string; read: boolean; at: string }> = []
+    for (const [key, rec] of Object.entries(this.data.entries)) {
+      const t = Date.parse(rec.at)
+      if (!Number.isNaN(t) && t >= sinceMs) out.push({ key, read: rec.read, at: rec.at })
+    }
+    out.sort((a, b) => Date.parse(a.at) - Date.parse(b.at))
+    return out
+  }
+
   private flush(): void {
     const tmp = `${this.file}.tmp`
     fs.writeFileSync(tmp, JSON.stringify(this.data))

@@ -11,6 +11,11 @@
  *   POST /api/read            — {uuids:[...]} mark read (idempotent)
  *   POST /api/unread          — {uuids:[...]} mark unread (idempotent)
  *   GET  /api/search?q=       — MemoGarden content search mapped onto the cache
+ *   GET  /api/sync            — offline-replica pull: feeds + FULL entries
+ *                               (?since=<iso> for an incremental slice keyed
+ *                               on absorption time, with a 60s overlap margin,
+ *                               plus cross-device readChanges; default = full
+ *                               snapshot)
  *   POST /api/sync            — force a cache refresh
  */
 
@@ -18,7 +23,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { promises as fs } from 'node:fs'
 import * as path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { EntryCache, type ReadlyEntry } from './cache.js'
+import { absorbedMsOf, EntryCache, type ReadlyEntry, type ReadlyFeed } from './cache.js'
 import { MemoClient, type MemoSource } from './memo.js'
 import { ReadStateStore } from './state.js'
 import { VERSION } from './version.js'
@@ -31,6 +36,12 @@ export const DEFAULT_DATA_DIR =
 /** MemoGarden sweeps hourly; a 5-minute cache top-up keeps readly current
  *  without leaning on the API between sweeps. */
 const SYNC_INTERVAL_MS = 5 * 60_000
+
+/** How far an incremental /api/sync reaches back past the client's cursor.
+ *  Clients dedupe identical rows for free (zero dirty writes), so generous
+ *  overlap is cheap insurance against same-ms cursor collisions and rows
+ *  absorbed between the cursor being written and the filter running. */
+const SYNC_OVERLAP_MS = 60_000
 
 const MAX_BODY_BYTES = 1_000_000
 
@@ -123,6 +134,24 @@ export async function startServe(opts: ServeOptions = {}): Promise<ServeHandle> 
   }
   const whenReady = sync('boot').then(() => undefined)
 
+  /** Subscriptions + unread/total counts, shared by /api/feeds and /api/sync. */
+  const computeFeeds = (): { feeds: Array<ReadlyFeed & { total: number; unread: number }>; unread: number } => {
+    const feeds = [...cache.feeds.values()]
+      .map((f) => {
+        let total = 0
+        let unread = 0
+        for (const e of cache.list) {
+          if (e.feed !== f.xmlUrl) continue
+          total++
+          if (!state.isRead(e.key)) unread++
+        }
+        return { ...f, total, unread }
+      })
+      .sort((a, b) => a.title.localeCompare(b.title))
+    const unread = cache.list.reduce((n, e) => n + (state.isRead(e.key) ? 0 : 1), 0)
+    return { feeds, unread }
+  }
+
   const server = createServer(async (req, res) => {
     try {
       const url = new URL(req.url ?? '/', 'http://localhost')
@@ -133,8 +162,13 @@ export async function startServe(opts: ServeOptions = {}): Promise<ServeHandle> 
 
       // List endpoints have nothing to serve until the first sync lands —
       // say so instead of answering empty lists (a cached empty shell is a
-      // lie that reads as "no articles").
-      if (url.pathname.startsWith('/api/') && url.pathname !== '/api/sync' && !booted) {
+      // lie that reads as "no articles"). POST /api/sync is exempt: it
+      // triggers the sync itself.
+      if (
+        url.pathname.startsWith('/api/') &&
+        !booted &&
+        !(url.pathname === '/api/sync' && req.method === 'POST')
+      ) {
         return json(res, 503, {
           ok: false,
           error: bootError ? `memogarden sync failed: ${bootError}` : 'booting — first memogarden sync in flight',
@@ -143,19 +177,7 @@ export async function startServe(opts: ServeOptions = {}): Promise<ServeHandle> 
       }
 
       if (req.method === 'GET' && url.pathname === '/api/feeds') {
-        const feeds = [...cache.feeds.values()]
-          .map((f) => {
-            let total = 0
-            let unread = 0
-            for (const e of cache.list) {
-              if (e.feed !== f.xmlUrl) continue
-              total++
-              if (!state.isRead(e.key)) unread++
-            }
-            return { ...f, total, unread }
-          })
-          .sort((a, b) => a.title.localeCompare(b.title))
-        const unread = cache.list.reduce((n, e) => n + (state.isRead(e.key) ? 0 : 1), 0)
+        const { feeds, unread } = computeFeeds()
         return json(res, 200, {
           ok: true,
           feeds,
@@ -232,6 +254,56 @@ export async function startServe(opts: ServeOptions = {}): Promise<ServeHandle> 
           ok: true,
           query: q,
           entries: entries.map((e) => trimEntry(e, state.isRead(e.key))),
+        })
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/sync') {
+        // Offline-replica pull. Full snapshot by default; ?since=<iso> hands
+        // back an incremental slice + read-state changes:
+        //   entries     — rows ABSORBED after `since - 60s` (absorption time,
+        //                 not realization time: a row can land in the cache
+        //                 minutes after MemoGarden realized it, and a cursor
+        //                 that outruns absorption would skip it forever).
+        //                 Inclusive comparison + the overlap margin make
+        //                 same-ms timestamps safe; clients dedupe identical
+        //                 rows into zero dirty writes.
+        //   readChanges — read/unread toggles (keyed by uuid) recorded after
+        //                 the same overlap instant, so device B learns device
+        //                 A's marks even when no new entries arrived.
+        // syncCursor is the server time captured BEFORE any of this — the
+        // next pull's `since`. Anything absorbed later carries absorbedAt >
+        // cursor, so it is guaranteed to ride the next slice.
+        const serverTime = new Date().toISOString()
+        const sinceRaw = url.searchParams.get('since')
+        const sinceMs = sinceRaw ? Date.parse(sinceRaw) : NaN
+        const since = Number.isNaN(sinceMs) ? null : sinceMs
+        const overlapSince = since === null ? null : since - SYNC_OVERLAP_MS
+        const { feeds, unread } = computeFeeds()
+        const entries = cache.list
+          .filter((e) => overlapSince === null || absorbedMsOf(e) >= overlapSince)
+          .map((e) => ({
+            ...trimEntry(e, state.isRead(e.key)),
+            description: e.description,
+            contentType: e.contentType,
+          }))
+        const readChanges: Array<{ uuid: string; read: boolean }> = []
+        if (overlapSince !== null) {
+          const uuidByKey = new Map(cache.list.map((e) => [e.key, e.uuid]))
+          for (const ch of state.changesSince(overlapSince)) {
+            const uuid = uuidByKey.get(ch.key)
+            if (uuid) readChanges.push({ uuid, read: ch.read })
+          }
+        }
+        return json(res, 200, {
+          ok: true,
+          version: VERSION,
+          serverTime,
+          syncCursor: serverTime,
+          reset: since === null,
+          feeds,
+          totals: { feeds: feeds.length, entries: cache.entries.size, unread },
+          entries,
+          readChanges,
         })
       }
 

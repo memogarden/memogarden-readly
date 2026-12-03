@@ -458,6 +458,87 @@ li.selected .entry-row {
   max-width: 42rem;
 }
 
+/* --- offline / sync status ---------------------------------------------- */
+
+/* subtle chip, bottom-right; hidden entirely in the normal synced state */
+.sync-chip {
+  position: fixed;
+  right: 12px;
+  bottom: calc(12px + env(safe-area-inset-bottom));
+  z-index: 30;
+  padding: 4px 10px;
+  border-radius: 12px;
+  font-size: 12px;
+  font-weight: 600;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  color: var(--ink-soft);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.15);
+}
+
+.sync-chip[data-kind='offline'] {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+.sync-chip[data-kind='error'] {
+  color: #b3543f;
+  border-color: #b3543f;
+}
+
+/* non-blocking banners: a slim strip docked at the bottom */
+.sync-banner {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 14px calc(8px + env(safe-area-inset-bottom));
+  background: var(--panel);
+  border-top: 1px solid var(--line);
+  font-size: 13px;
+  color: var(--ink);
+}
+
+.sync-banner[data-kind='auth'] .sync-banner-text {
+  color: var(--ink-soft);
+}
+
+.sync-banner[data-kind='quarantine'] .sync-banner-text {
+  color: #b3543f;
+}
+
+.sync-banner .text-btn {
+  font-size: 13px;
+}
+
+/* --- crash guard --------------------------------------------------------- */
+
+.crash {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 24px;
+  text-align: center;
+  color: var(--ink-soft);
+}
+
+.crash-detail {
+  margin: 0;
+  max-width: 40rem;
+  overflow-x: auto;
+  font-size: 12px;
+  color: #b3543f;
+}
+
 /* --- mobile ------------------------------------------------------------ */
 
 @media (max-width: 900px) {
