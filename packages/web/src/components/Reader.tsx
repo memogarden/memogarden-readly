@@ -90,7 +90,7 @@ export function Reader({ entry, isLoading, hasPrev, hasNext, onNavigate, onClose
         <button
           className="text-btn"
           disabled={!hasPrev}
-          title="Newer article"
+          title="Read earlier this session"
           onClick={() => onNavigate(-1)}
         >
           ← Previous
@@ -98,7 +98,7 @@ export function Reader({ entry, isLoading, hasPrev, hasNext, onNavigate, onClose
         <button
           className="text-btn"
           disabled={!hasNext}
-          title="Older article"
+          title="Forward in history, else the next unread article"
           onClick={() => onNavigate(1)}
         >
           Next →
