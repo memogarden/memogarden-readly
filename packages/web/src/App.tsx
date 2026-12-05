@@ -21,6 +21,17 @@ export default function App() {
   // history entry the reader owns — restore the open article from it instead
   // of dropping the user back on the main view.
   const [selected, setSelected] = useState<string | null>(() => readerState()?.uuid ?? null)
+  // Session reading path: every article opened this session is appended (a
+  // fresh open truncates the forward branch, browser-style), so ← Previous
+  // replays that path even after articles left the current view — read rows
+  // drop out of the unread list, but the session remembers them. Next walks
+  // forward through the path first, then falls to the view's rows. Moving
+  // within the path never re-marks read: entries were opened (read) earlier,
+  // and re-marking would fight an explicit "Mark unread".
+  const [nav, setNav] = useState<{ stack: string[]; pos: number }>(() => {
+    const boot = readerState()?.uuid
+    return boot ? { stack: [boot], pos: 0 } : { stack: [], pos: -1 }
+  })
   const entries = useEntries(view)
   const detail = useEntry(selected)
   const markRead = useMarkRead()
@@ -28,26 +39,38 @@ export default function App() {
 
   const open = useCallback(
     (uuid: string) => {
+      setNav((n) => (n.stack[n.pos] === uuid ? n : { stack: [...n.stack.slice(0, n.pos + 1), uuid], pos: n.pos + 1 }))
       setSelected(uuid)
       markRead.mutate([uuid]) // read on open — optimistic, idempotent server-side
     },
     [markRead],
   )
 
-  /** Prev/next walk the loaded rows of the current view (the list pane's
-   *  order, newest-first). Previous = the row above (newer), next = the row
-   *  below (older); both only reach rows already loaded. The selected row can
-   *  leave a filtered (unread) view once its refetch lands — then "next"
-   *  falls to the top of the remaining rows and "prev" is unknown. */
   const rows = useMemo(() => entries.data?.pages.flatMap((p) => p.entries) ?? [], [entries.data])
   const index = selected ? rows.findIndex((e) => e.uuid === selected) : -1
   const navigate = useCallback(
     (delta: -1 | 1) => {
-      const at = index === -1 && delta === 1 ? 0 : index + delta
-      const target = rows[at]
-      if (target) open(target.uuid)
+      // back/forward within this session's reading path — reaches rows the
+      // unread view already filtered away; no markRead on the move (entries
+      // were read when opened, and re-marking would fight "Mark unread")
+      if (delta === -1 && nav.pos > 0) {
+        setNav((n) => ({ ...n, pos: Math.max(0, n.pos - 1) }))
+        setSelected(nav.stack[nav.pos - 1])
+        return
+      }
+      if (delta === 1 && nav.pos < nav.stack.length - 1) {
+        setNav((n) => ({ ...n, pos: Math.min(n.stack.length - 1, n.pos + 1) }))
+        setSelected(nav.stack[nav.pos + 1])
+        return
+      }
+      // forward history spent — Next slides down the current view's rows
+      if (delta === 1) {
+        const at = index === -1 ? 0 : index + 1
+        const target = rows[at]
+        if (target) open(target.uuid)
+      }
     },
-    [rows, index, open],
+    [nav, index, rows, open],
   )
 
   const toggleUnread = useCallback(
@@ -126,8 +149,11 @@ export default function App() {
       <Reader
         entry={detail.data ?? null}
         isLoading={detail.isLoading}
-        hasPrev={index > 0}
-        hasNext={index === -1 ? rows.length > 0 : index < rows.length - 1}
+        hasPrev={nav.pos > 0}
+        hasNext={
+          nav.pos < nav.stack.length - 1 ||
+          (index === -1 ? rows.length > 0 : index < rows.length - 1)
+        }
         onNavigate={navigate}
         onClose={closeReader}
         onToggleUnread={toggleUnread}

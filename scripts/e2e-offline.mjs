@@ -243,6 +243,52 @@ try {
     const feeds = await (await fetch(`${BASE}/api/feeds`)).json()
     if (feeds.totals.unread !== 2) throw new Error(`server unread=${feeds.totals.unread}, want 2`)
   })
+  // 5 — session nav in the unread view: ← Previous must reach articles this
+  // session already opened, even after they left the unread list (read rows
+  // drop out of the filtered view — that used to leave "prev unknown", so the
+  // button stayed disabled for the whole session). The phase-3 reload seeded
+  // e2 into the path, so the session path is [e2 → e3 → e4] here — Previous
+  // must walk it back across the reload, and Next replay it forward first.
+  const prevBtn = 'button:has-text("← Previous")'
+  const nextBtn = 'button:has-text("Next →")'
+  const btnDisabled = (label) =>
+    `[...document.querySelectorAll('button')].some((b) => (b.textContent ?? '').includes(${JSON.stringify(label)}) && b.disabled)`
+  await page.click('.nav-item:has-text("All unread")') // reader closes on the switch
+  await expect('Previous reaches the article the queue consumed (regression)', async () => {
+    await page.click('.entry-row:has-text("Article e3")') // open → read → leaves the unread list
+    await page.waitForSelector('.reader-html:has-text("Third article body content.")', { timeout: 10_000 })
+    await page.waitForSelector('.entry-row:has-text("Article e3")', { state: 'detached', timeout: 10_000 })
+    await page.click(nextBtn) // forward history spent → only unread row left: e4
+    await page.waitForSelector('.reader-html:has-text("Fourth article body content.")', { timeout: 10_000 })
+    if (!(await page.locator(prevBtn).isEnabled())) throw new Error('Previous stayed disabled after Next (the regression)')
+    await page.click(prevBtn) // → e3, the article the queue already consumed
+    await page.waitForSelector('.reader-html:has-text("Third article body content.")', { timeout: 10_000 })
+    await page.click(prevBtn) // → e2, seeded by the phase-3 reload: path survives reloads
+    await page.waitForSelector('.reader-html:has-text("Second article body content.")', { timeout: 10_000 })
+    // session start (e2) — nothing before it this session
+    try {
+      await page.waitForFunction(btnDisabled('← Previous'), undefined, { timeout: 10_000 })
+    } catch (e) {
+      const state = await page.evaluate(() => ({
+        reader: document.querySelector('.reader-title')?.textContent ?? null,
+        buttons: [...document.querySelectorAll('.reader-actionbar button')].map((b) => [b.textContent?.trim(), b.disabled]),
+        rows: [...document.querySelectorAll('.entry-row .entry-title')].map((r) => r.textContent),
+      }))
+      console.error('nav state at failure:', JSON.stringify(state))
+      throw e
+    }
+  })
+  await expect('forward replays the path before sliding down the unread rows', async () => {
+    await page.click(nextBtn) // forward through the path → e3
+    await page.waitForSelector('.reader-html:has-text("Third article body content.")', { timeout: 10_000 })
+    await page.click(nextBtn) // forward → e4 (pos 2, path end)
+    await page.waitForSelector('.reader-html:has-text("Fourth article body content.")', { timeout: 10_000 })
+    // e4 read+dropped, rows empty: no forward left, nothing queued → Next parks
+    await page.waitForFunction(btnDisabled('Next →'), undefined, { timeout: 10_000 })
+    await page.click(prevBtn) // the session path still goes home → e3
+    await page.waitForSelector('.reader-html:has-text("Third article body content.")', { timeout: 10_000 })
+    if (!(await page.locator(nextBtn).isEnabled())) throw new Error('Next disabled mid-path (e4 is forward)')
+  })
   await expect('no page errors through the whole run', async () => {
     if (pageErrors.length > 0) throw new Error(pageErrors.join(' | '))
   })
