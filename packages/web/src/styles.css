@@ -97,6 +97,13 @@ button {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  /* the sticky titlebar's collapse animates its flow height while pinned;
+     scroll anchoring compensates for that shift and can nudge scrollTop back
+     across the sentinel, flapping compact — the collapse owns the shift */
+  overflow-anchor: none;
+  /* boundary gestures stay inside the reader: no chaining to root
+     overscroll / Android pull-to-refresh while reading */
+  overscroll-behavior-y: contain;
   padding: 0 24px 24px;
 }
 
