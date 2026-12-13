@@ -18,8 +18,10 @@ const queryClient = new QueryClient({
   },
 })
 
-// Dead Access session → the API layer raises this; the offline orchestrator
-// pauses sync and the banner shows — no redirect away from offline reading.
+// Dead platform session (explicit 401, or a probe-confirmed network-level
+// death) → the API layer raises this; the offline orchestrator pauses sync
+// and the banner hosts the login panel — no redirect away from offline
+// reading.
 setSessionExpiredHandler(() => notifyAuthExpired())
 
 // A background pull only fires this when it actually changed data; re-derive

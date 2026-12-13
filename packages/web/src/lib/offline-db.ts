@@ -58,6 +58,9 @@ export interface OfflineBackend {
   readonly kind: 'idb' | 'memory'
   getAllFeeds(): Promise<StoredFeed[]>
   putFeeds(feeds: StoredFeed[]): Promise<void>
+  /** Remove exactly the rows passed (a wholesale feed replacement must also
+   *  persist its vanishings, or a cold boot resurrects dropped feeds). */
+  deleteFeeds(ids: string[]): Promise<void>
   getAllEntries(): Promise<StoredEntry[]>
   /** Dirty-only write: exactly the rows passed, nothing else. */
   putEntries(entries: StoredEntry[]): Promise<void>
@@ -133,6 +136,13 @@ class IdbBackend implements OfflineBackend {
     })
   }
 
+  deleteFeeds(ids: string[]): Promise<void> {
+    return this.tx(['feeds'], 'readwrite', async (t) => {
+      const store = t.objectStore('feeds')
+      for (const id of ids) store.delete(id)
+    })
+  }
+
   getAllEntries(): Promise<StoredEntry[]> {
     return this.tx(['entries'], 'readonly', (t) =>
       requestAsPromise(t.objectStore('entries').getAll() as IDBRequest<StoredEntry[]>),
@@ -201,6 +211,10 @@ export class MemoryBackend implements OfflineBackend {
 
   async putFeeds(feeds: StoredFeed[]): Promise<void> {
     for (const f of feeds) this.feeds.set(f.id, { ...f })
+  }
+
+  async deleteFeeds(ids: string[]): Promise<void> {
+    for (const id of ids) this.feeds.delete(id)
   }
 
   getAllEntries(): Promise<StoredEntry[]> {
