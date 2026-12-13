@@ -14,7 +14,8 @@
     "build": "npm run build -w @readly/server && npm run build -w @readly/web",
     "test": "npm run test -w @readly/server && npm run test -w @readly/web",
     "readly": "node packages/server/dist/bin/readly.js",
-    "web:dev": "npm run dev -w @readly/web"
+    "web:dev": "npm run dev -w @readly/web",
+    "package:app": "npm run build -w @readly/web && node scripts/package-app.mjs"
   },
   "devDependencies": {
     "@types/node": "^24",

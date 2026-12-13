@@ -1,0 +1,25 @@
+# readly — MemoGarden app manifest (client-platform spec §4.1).
+#
+# Served by the platform at /apps/readly/ (spec §11.2). This file lives at the
+# repo root and is copied verbatim into the installable package by
+# scripts/package-app.mjs, together with the built web bundle:
+#
+#     <apps root>/readly/memogarden.app.yaml
+#     <apps root>/readly/dist/
+#
+# slug must equal the package directory name. `store: false` = pure webapp
+# client: IndexedDB cache only, no local JSON store and nothing to drain.
+# read state stays per-device (IndexedDB) until it has a Core schema home
+# (spec §13.2).
+slug: readly
+name: Readly
+version: 1.0.0
+description: RSS reader — the first MemoGarden app
+modes: [webapp]
+grants:
+  request:
+    grants: []
+    capabilities: [mg_api]
+store: false
+entry:
+  webapp: dist/
