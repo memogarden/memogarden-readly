@@ -6,8 +6,8 @@
  * Layer 3 — read/unread mutations enqueue to the IDB outbox BEFORE applying
  *   optimistically (IDB failure must never leave unsyncable ghost state),
  *   then commit LOCALLY: the IndexedDB replica is the authoritative read
- *   state (per device; cross-device sync pauses until read state has a Core
- *   schema home). A mark applies to the replica + store and deletes its own
+ *   state (per device — other devices are simply not synced until read
+ *   state has a Core schema home). A mark applies to the replica + store and deletes its own
  *   op — marks work fully offline. An op still in the outbox at boot means
  *   the process died between enqueue and apply, so boot replays it.
  *   Same-device tabs stay coherent via a BroadcastChannel (the committing
