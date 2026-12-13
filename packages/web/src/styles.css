@@ -516,12 +516,39 @@ li.selected .entry-row {
   color: var(--ink-soft);
 }
 
-.sync-banner[data-kind='quarantine'] .sync-banner-text {
-  color: #b3543f;
-}
-
 .sync-banner .text-btn {
   font-size: 13px;
+}
+
+/* login panel (auth-expired banner): an inline credential form in the same
+   slim strip — signing in is user-initiated and never blocks offline reading */
+.login-panel {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.login-field {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--ink-soft);
+}
+
+.login-field input {
+  width: 11rem;
+  max-width: 100%;
+  padding: 5px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--ink);
+  font: inherit;
+}
+
+.login-error {
+  color: #b3543f;
 }
 
 /* --- crash guard --------------------------------------------------------- */

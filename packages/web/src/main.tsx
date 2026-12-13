@@ -5,6 +5,7 @@ import App from './App.js'
 import { ErrorBoundary } from './components/ErrorBoundary.js'
 import { initOffline, notifyAuthExpired, setPullListener } from './lib/offline.js'
 import { setSessionExpiredHandler } from './lib/session.js'
+import { registerServiceWorker } from './lib/sw-register.js'
 import './styles.css'
 
 const queryClient = new QueryClient({
@@ -17,8 +18,10 @@ const queryClient = new QueryClient({
   },
 })
 
-// Dead Access session → the API layer raises this; the offline orchestrator
-// pauses sync and the banner shows — no redirect away from offline reading.
+// Dead platform session (explicit 401, or a probe-confirmed network-level
+// death) → the API layer raises this; the offline orchestrator pauses sync
+// and the banner hosts the login panel — no redirect away from offline
+// reading.
 setSessionExpiredHandler(() => notifyAuthExpired())
 
 // A background pull only fires this when it actually changed data; re-derive
@@ -41,8 +44,8 @@ createRoot(document.getElementById('root') as HTMLElement).render(
   </StrictMode>,
 )
 
-if ('serviceWorker' in navigator) {
-  window.addEventListener('load', () => {
-    void navigator.serviceWorker.register('/sw.js')
-  })
-}
+// Path-scoped worker under the app prefix; also unregisters the legacy
+// root-scoped worker on first load (same-origin cutover).
+window.addEventListener('load', () => {
+  void registerServiceWorker()
+})

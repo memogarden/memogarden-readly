@@ -4,8 +4,9 @@
  *  and popping it lands back on the list view.
  *
  * Offline-first: data now comes from the local replica, so these tests seed
- * the offline store instead of mocking read endpoints; only the drain calls
- * (markRead/markUnread) are mocked at the api boundary. */
+ * the offline store instead of mocking read endpoints; the api module is
+ * mocked only so an accidental network call would show, and marks are
+ * asserted against the replica + store. */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -16,22 +17,21 @@ vi.mock('../src/lib/api.js', async (importOriginal) => {
   return {
     ...actual,
     api: {
-      feeds: vi.fn(),
-      entries: vi.fn(),
-      entry: vi.fn(),
-      markRead: vi.fn(async () => ({ marked: 0, unknown: 0 })),
-      markUnread: vi.fn(async () => ({ marked: 0, unknown: 0 })),
-      search: vi.fn(),
-      pull: vi.fn(async () => {
-        throw new TypeError('Failed to fetch')
+      factProbe: vi.fn(async () => {
+        throw new TypeError('offline in tests')
       }),
-      sync: vi.fn(),
+      queryFacts: vi.fn(async () => {
+        throw new TypeError('offline in tests')
+      }),
+      searchFactUuids: vi.fn(async () => []),
+      introspect: vi.fn(),
+      login: vi.fn(),
     },
   }
 })
 
-import { api } from '../src/lib/api.js'
 import App from '../src/App.js'
+import { __dbForTests, replicaEntryDetail } from '../src/lib/offline.js'
 import { entry, feed, freshOffline, setOnline } from './offline-helpers.js'
 
 beforeEach(async () => {
@@ -41,8 +41,6 @@ beforeEach(async () => {
       throw new TypeError('Failed to fetch')
     }),
   )
-  vi.mocked(api.markRead).mockClear().mockResolvedValue({ marked: 1, unknown: 0 })
-  vi.mocked(api.markUnread).mockClear().mockResolvedValue({ marked: 1, unknown: 0 })
   setOnline(true)
   await freshOffline(
     [feed({ total: 2, unread: 2 })],
@@ -81,10 +79,9 @@ describe('App history integration (Android Back closes the reader)', () => {
     window.history.back() // the Android back gesture
     await waitFor(() => expect(screen.getByText('Select an article to read.')).toBeTruthy())
     expect(window.history.state?.readly ?? null).toBeNull()
-    // opening marks read — via the outbox drain
-    await waitFor(() =>
-      expect(vi.mocked(api.markRead).mock.calls.map((c) => c[0])).toContainEqual(['u0']),
-    )
+    // opening marked u0 read — a local commit: replica flipped, journal empty
+    await waitFor(() => expect(replicaEntryDetail('u0')?.read).toBe(true))
+    expect(await (__dbForTests() as import('../src/lib/offline-db.js').OfflineBackend).getAllOps()).toHaveLength(0)
   })
 
   it('article→article navigation (prev/next) does not stack history entries', async () => {
@@ -121,6 +118,8 @@ describe('App history integration (Android Back closes the reader)', () => {
     expect(window.history.state?.uuid).toBe('u0')
     // restore must not re-mark the article read (only open() does that)
     await new Promise((r) => setTimeout(r, 20))
-    expect(vi.mocked(api.markRead)).not.toHaveBeenCalled()
+    const db = __dbForTests() as import('../src/lib/offline-db.js').OfflineBackend
+    expect(await db.getAllOps()).toHaveLength(0) // no journal activity
+    expect(replicaEntryDetail('u0')?.read).toBe(false) // and no local mark either
   })
 })

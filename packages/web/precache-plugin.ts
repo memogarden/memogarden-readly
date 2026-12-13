@@ -10,23 +10,25 @@ import { promises as fs } from 'node:fs'
 import * as path from 'node:path'
 import type { Plugin } from 'vite'
 
-/** dist-relative file paths → precache URLs. Deterministic and sorted so the
- *  manifest hash only moves when the bundle actually changes. Never lists the
- *  worker itself or the manifest (both must always come from the network). */
-export function collectPrecacheUrls(files: string[]): string[] {
+/** dist-relative file paths → precache URLs, anchored under `base` (the
+ *  Vite-configured app base, e.g. `/apps/readly/`). Deterministic and sorted
+ *  so the manifest hash only moves when the bundle actually changes. Never
+ *  lists the worker itself or the manifest (both must always come from the
+ *  network). */
+export function collectPrecacheUrls(files: string[], base = '/'): string[] {
   const urls = new Set<string>()
   for (const f of files) {
     const rel = f.split(path.sep).join('/')
     if (rel === 'index.html') {
-      urls.add('/')
+      urls.add(base)
       continue
     }
     if (rel === 'sw.js' || rel === 'precache-manifest.json') continue
     if (rel.startsWith('assets/') && (rel.endsWith('.js') || rel.endsWith('.css'))) {
-      urls.add(`/${rel}`)
+      urls.add(`${base}${rel}`)
       continue
     }
-    if (rel === 'manifest.webmanifest' || rel.startsWith('icons/')) urls.add(`/${rel}`)
+    if (rel === 'manifest.webmanifest' || rel.startsWith('icons/')) urls.add(`${base}${rel}`)
   }
   return [...urls].sort()
 }
@@ -47,13 +49,16 @@ async function walkFiles(dir: string, base = ''): Promise<string[]> {
 }
 
 export function readlyPrecache(): Plugin {
-  // Resolved from the actual Vite config — never a CWD-relative 'dist'.
+  // Resolved from the actual Vite config — never a CWD-relative 'dist' or a
+  // guessed base.
   let resolvedOutDir = 'dist'
+  let resolvedBase = '/'
   return {
     name: 'readly-precache',
     apply: 'build',
     configResolved(resolved) {
       resolvedOutDir = path.resolve(resolved.root, resolved.build.outDir)
+      resolvedBase = resolved.base
     },
     async closeBundle() {
       let files: string[]
@@ -62,7 +67,7 @@ export function readlyPrecache(): Plugin {
       } catch {
         return // no dist output (watch teardown) — nothing to stamp
       }
-      const manifest = `${JSON.stringify({ urls: collectPrecacheUrls(files) }, null, 2)}\n`
+      const manifest = `${JSON.stringify({ urls: collectPrecacheUrls(files, resolvedBase) }, null, 2)}\n`
       await fs.writeFile(path.join(resolvedOutDir, 'precache-manifest.json'), manifest, 'utf8')
       const swPath = path.join(resolvedOutDir, 'sw.js')
       const sw = await fs.readFile(swPath, 'utf8').catch(() => null)

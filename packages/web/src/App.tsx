@@ -41,7 +41,7 @@ export default function App() {
     (uuid: string) => {
       setNav((n) => (n.stack[n.pos] === uuid ? n : { stack: [...n.stack.slice(0, n.pos + 1), uuid], pos: n.pos + 1 }))
       setSelected(uuid)
-      markRead.mutate([uuid]) // read on open — optimistic, idempotent server-side
+      markRead.mutate([uuid]) // read on open — optimistic, idempotent local commit
     },
     [markRead],
   )
