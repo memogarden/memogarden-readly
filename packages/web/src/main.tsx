@@ -5,6 +5,7 @@ import App from './App.js'
 import { ErrorBoundary } from './components/ErrorBoundary.js'
 import { initOffline, notifyAuthExpired, setPullListener } from './lib/offline.js'
 import { setSessionExpiredHandler } from './lib/session.js'
+import { registerServiceWorker } from './lib/sw-register.js'
 import './styles.css'
 
 const queryClient = new QueryClient({
@@ -41,8 +42,8 @@ createRoot(document.getElementById('root') as HTMLElement).render(
   </StrictMode>,
 )
 
-if ('serviceWorker' in navigator) {
-  window.addEventListener('load', () => {
-    void navigator.serviceWorker.register('/sw.js')
-  })
-}
+// Path-scoped worker under the app prefix; also unregisters the legacy
+// root-scoped worker on first load (same-origin cutover).
+window.addEventListener('load', () => {
+  void registerServiceWorker()
+})
