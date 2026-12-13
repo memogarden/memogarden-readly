@@ -1,7 +1,9 @@
 /** Replica-backed hooks (offline-first): mark-all-read must still invalidate
  *  the entries lists (the user-reported staleness regression), the unread
  *  view must slide to the next batch, and marks must apply to the replica +
- *  queue while offline. */
+ *  store with no network call at all (webapp mode: read state commits
+ *  locally). Assertions run against the replica and the IDB backend — the
+ *  api module is only mocked so an accidental network call would show. */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act, renderHook, waitFor } from '@testing-library/react'
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
@@ -12,24 +14,23 @@ vi.mock('../src/lib/api.js', async (importOriginal) => {
   return {
     ...actual,
     api: {
-      feeds: vi.fn(),
-      entries: vi.fn(),
-      entry: vi.fn(),
-      markRead: vi.fn(async () => ({ marked: 0, unknown: 0 })),
-      markUnread: vi.fn(async () => ({ marked: 0, unknown: 0 })),
-      search: vi.fn(),
-      pull: vi.fn(async () => {
-        throw new TypeError('Failed to fetch')
+      factProbe: vi.fn(async () => {
+        throw new TypeError('offline in tests')
       }),
-      sync: vi.fn(),
+      queryFacts: vi.fn(async () => {
+        throw new TypeError('offline in tests')
+      }),
+      searchFactUuids: vi.fn(async () => []),
+      introspect: vi.fn(),
+      login: vi.fn(),
     },
   }
 })
 
 import { api } from '../src/lib/api.js'
 import { useEntries, useEntry, useFeeds, useMarkAllRead, useMarkRead } from '../src/lib/hooks.js'
-import { __dbForTests, drainOutbox, getOfflineSnapshot, replicaEntryDetail } from '../src/lib/offline.js'
-import { entry, feed, freshOffline, settle, setOnline } from './offline-helpers.js'
+import { __dbForTests, getOfflineSnapshot, replicaEntryDetail } from '../src/lib/offline.js'
+import { entry, feed, freshOffline, setOnline } from './offline-helpers.js'
 
 function wrapper(qc: QueryClient) {
   return function Wrapper({ children }: { children: ReactNode }) {
@@ -47,8 +48,6 @@ beforeEach(async () => {
       throw new TypeError('Failed to fetch')
     }),
   )
-  vi.mocked(api.markRead).mockClear().mockResolvedValue({ marked: 1, unknown: 0 })
-  vi.mocked(api.markUnread).mockClear().mockResolvedValue({ marked: 1, unknown: 0 })
   setOnline(true)
   await freshOffline(seededFeeds(), seededEntries())
 })
@@ -58,17 +57,25 @@ afterEach(() => {
 })
 
 describe('useMarkAllRead', () => {
-  it('chunks marks then invalidates the entries lists', async () => {
+  it('chunks marks into outbox ops, commits locally, and invalidates the lists', async () => {
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
     const invalidate = vi.spyOn(qc, 'invalidateQueries').mockResolvedValue()
 
-    const rows = seededEntries()
+    // 201 unread rows → the 200-row chunk boundary is crossed exactly once
+    const many = Array.from({ length: 201 }, (_, i) => entry(`m${i}`))
+    await freshOffline([feed({ total: 201, unread: 201 })], many)
+    const db = __dbForTests() as import('../src/lib/offline-db.js').OfflineBackend
+    const enqueueSpy = vi.spyOn(db, 'enqueueOp')
+
     const { result } = renderHook(() => useMarkAllRead(), { wrapper: wrapper(qc) })
+    await act(() => result.current.mutateAsync(many))
 
-    await act(() => result.current.mutateAsync(rows))
-
-    expect(api.markRead).toHaveBeenCalledTimes(1)
-    expect(vi.mocked(api.markRead).mock.calls[0]?.[0]).toEqual(['u0', 'u1', 'u2'])
+    const chunks = enqueueSpy.mock.calls.map((c) => (c[0] as { uuids: string[] }).uuids)
+    expect(chunks).toHaveLength(2)
+    expect(chunks[0]).toHaveLength(200)
+    expect(chunks[1]).toHaveLength(1)
+    // each chunk commits locally — the journal rows are gone when it lands
+    expect(await db.getAllOps()).toHaveLength(0)
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ['entries'] })
     // feeds counts get re-validated too (via the inner markRead mutation)
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ['feeds'] })
@@ -96,7 +103,7 @@ describe('useMarkAllRead', () => {
     })
   })
 
-  it('marks apply to the replica and feed counts, online or not', async () => {
+  it('marks apply to the replica and feed counts with zero network, online or not', async () => {
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
     const { result } = renderHook(
       () => ({
@@ -109,24 +116,23 @@ describe('useMarkAllRead', () => {
 
     await waitFor(() => expect(result.current.feeds.data).toBeDefined())
     expect(result.current.feeds.data?.totals.unread).toBe(3)
+    vi.mocked(api.factProbe).mockClear()
+    vi.mocked(api.queryFacts).mockClear()
 
     setOnline(false)
     await act(() => result.current.markRead.mutateAsync(['u0', 'u1']))
-    // no network attempt while offline — the op waits in the outbox
-    expect(api.markRead).not.toHaveBeenCalled()
-    expect(getOfflineSnapshot().pending).toBe(1)
+    // no network attempt at all — the mark committed locally
+    expect(api.factProbe).not.toHaveBeenCalled()
+    expect(api.queryFacts).not.toHaveBeenCalled()
+    expect(getOfflineSnapshot().pending).toBe(0)
+    expect(await (__dbForTests() as import('../src/lib/offline-db.js').OfflineBackend).getAllOps()).toHaveLength(0)
 
     await waitFor(() => {
       expect(result.current.feeds.data?.totals.unread).toBe(1)
       expect(result.current.entries.data?.pages[0].entries.map((e) => e.uuid)).toEqual(['u2'])
     })
-
-    // back online: the queued op drains
-    setOnline(true)
-    await drainOutbox()
-    await settle()
-    expect(api.markRead).toHaveBeenCalledWith(['u0', 'u1'])
-    expect(getOfflineSnapshot().pending).toBe(0)
+    expect(replicaEntryDetail('u0')?.read).toBe(true)
+    expect(replicaEntryDetail('u1')?.read).toBe(true)
   })
 })
 

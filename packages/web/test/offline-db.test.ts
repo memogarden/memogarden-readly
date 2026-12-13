@@ -31,6 +31,16 @@ describe('MemoryBackend', () => {
     expect(rows).toHaveLength(2)
   })
 
+  it('deletes exactly the feed rows passed (wholesale replacement vanishings)', async () => {
+    const db = new MemoryBackend()
+    const f1 = feed()
+    const f2 = feed({ id: 'https://y/feed.xml', uuid: 'y-uuid', xmlUrl: 'https://y/feed.xml', title: 'Y' })
+    await db.putFeeds([f1, f2])
+    await db.deleteFeeds([f1.id])
+    const feeds = await db.getAllFeeds()
+    expect(feeds.map((f) => f.id)).toEqual(['https://y/feed.xml'])
+  })
+
   it('stores and returns meta values', async () => {
     const db = new MemoryBackend()
     expect(await db.getMeta('lastSyncAt')).toBeUndefined()

@@ -5,7 +5,11 @@
  *  through the same path, then falls to the view's rows. Moving within the
  *  path re-marks nothing: the entries are already read, and re-marking would
  *  undo an explicit "Mark unread". Browser history stays decoupled — the
- *  session stack lives in app state, hardware Back still closes the reader. */
+ *  session stack lives in app state, hardware Back still closes the reader.
+ *
+ * Marks are local commits in webapp mode: "re-mark" assertions count outbox
+ * journal enqueues (each mark writes exactly one, then deletes it on apply),
+ * not network calls. */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -16,22 +20,21 @@ vi.mock('../src/lib/api.js', async (importOriginal) => {
   return {
     ...actual,
     api: {
-      feeds: vi.fn(),
-      entries: vi.fn(),
-      entry: vi.fn(),
-      markRead: vi.fn(async () => ({ marked: 0, unknown: 0 })),
-      markUnread: vi.fn(async () => ({ marked: 0, unknown: 0 })),
-      search: vi.fn(),
-      pull: vi.fn(async () => {
-        throw new TypeError('Failed to fetch')
+      factProbe: vi.fn(async () => {
+        throw new TypeError('offline in tests')
       }),
-      sync: vi.fn(),
+      queryFacts: vi.fn(async () => {
+        throw new TypeError('offline in tests')
+      }),
+      searchFactUuids: vi.fn(async () => []),
+      introspect: vi.fn(),
+      login: vi.fn(),
     },
   }
 })
 
-import { api } from '../src/lib/api.js'
 import App from '../src/App.js'
+import { __dbForTests } from '../src/lib/offline.js'
 import { entry, feed, freshOffline, setOnline } from './offline-helpers.js'
 
 beforeEach(async () => {
@@ -41,8 +44,6 @@ beforeEach(async () => {
       throw new TypeError('Failed to fetch')
     }),
   )
-  vi.mocked(api.markRead).mockClear().mockResolvedValue({ marked: 1, unknown: 0 })
-  vi.mocked(api.markUnread).mockClear().mockResolvedValue({ marked: 1, unknown: 0 })
   setOnline(true)
   await freshOffline(
     [feed({ total: 3, unread: 3 })],
@@ -62,6 +63,12 @@ function renderApp() {
       <QueryClientProvider client={qc}>{children}</QueryClientProvider>
     ),
   })
+}
+
+/** Count outbox journal enqueues that reference uuid (each mark = one). */
+function enqueuesWith(uuid: string): number {
+  const db = __dbForTests() as import('../src/lib/offline-db.js').OfflineBackend
+  return vi.mocked(db.enqueueOp).mock.calls.filter((c) => (c[0] as { uuids: string[] }).uuids.includes(uuid)).length
 }
 
 async function openRow(uuid: string) {
@@ -102,6 +109,8 @@ describe('Reader session nav (browsing back through read articles)', () => {
   })
 
   it('never re-marks a session move read (would undo an explicit Mark unread)', async () => {
+    const db = __dbForTests() as import('../src/lib/offline-db.js').OfflineBackend
+    vi.spyOn(db, 'enqueueOp')
     renderApp()
     await openRow('u1')
     await goneFromList('u1')
@@ -109,9 +118,10 @@ describe('Reader session nav (browsing back through read articles)', () => {
     await screen.findByText('body of u2')
     fireEvent.click(prevButton())
     await screen.findByText('body of u1')
-    await waitFor(() => expect(vi.mocked(api.markRead)).toHaveBeenCalled())
-    const marked = vi.mocked(api.markRead).mock.calls.flatMap((call) => call[0])
-    expect(marked.filter((c) => c === 'u1')).toHaveLength(1) // once: on open only
+    await waitFor(() => expect(enqueuesWith('u1')).toBe(1)) // once: on open only
+    fireEvent.click(nextButton())
+    await screen.findByText('body of u2')
+    expect(enqueuesWith('u1')).toBe(1) // the session move added nothing
   })
 
   it('after forward history is spent, Next slides down the remaining unread rows', async () => {
@@ -159,10 +169,13 @@ describe('Reader session nav (browsing back through read articles)', () => {
 
   it('a reload mid-read seeds a fresh path: Previous starts disabled, no re-mark', async () => {
     window.history.replaceState({ readly: 'reader', uuid: 'u1' }, '')
+    const db = __dbForTests() as import('../src/lib/offline-db.js').OfflineBackend
+    vi.spyOn(db, 'enqueueOp')
     renderApp()
     await screen.findByText('body of u1')
     expect(prevButton().disabled).toBe(true)
     await new Promise((r) => setTimeout(r, 20))
-    expect(vi.mocked(api.markRead)).not.toHaveBeenCalled()
+    expect(enqueuesWith('u1')).toBe(0) // restore marks nothing
+    expect(await db.getAllOps()).toHaveLength(0)
   })
 })
