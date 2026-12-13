@@ -11,7 +11,12 @@
  *   op — marks work fully offline. An op still in the outbox at boot means
  *   the process died between enqueue and apply, so boot replays it.
  *   Same-device tabs stay coherent via a BroadcastChannel (the committing
- *   tab already wrote IDB; the others mirror the flags into memory).
+ *   tab already wrote IDB; the others mirror the flags into memory). The
+ *   channel carries two message kinds: `read-state` mirrors a local mark
+ *   commit, `data-changed` announces a pull that absorbed rows — receivers
+ *   force one probe-bypassing re-pull, because the sender's walk already
+ *   stamped the SHARED probe markers. Pre-union messages without `kind`
+ *   read as read-state (mixed-version tolerance).
  * Layer 4 — pulls defer while the outbox is live (drain first, then pull)
  *   and never clobber entries touched mid-pull.
  * Layer 5 — a dead platform session pauses sync (`auth-expired`) WITHOUT
@@ -68,6 +73,9 @@ let lastAuthProbe = 0
 let listenersRegistered = false
 let pullListener: (() => void) | null = null
 let channel: BroadcastChannel | null = null
+/** Set by a sibling's data-changed ping: the next syncFromPlatform skips the
+ *  probe short-circuit once (the sender's walk stamped the shared probes). */
+let forcedPullNext = false
 
 const listeners = new Set<() => void>()
 let snapshot: OfflineSnapshot = { hydrated: false, status, pending }
@@ -85,6 +93,14 @@ function setStatus(next: SyncStatus): void {
   if (status === next) return
   status = next
   emit()
+}
+
+/** Read the live status. A function call on purpose: TS flow-narrows the
+ *  module variable after doPull's own auth-expired gate, but the api-layer
+ *  signal (notifyAuthExpired) can flip it mid-pull — reads that must see the
+ *  CURRENT value go through here. */
+function currentStatus(): SyncStatus {
+  return status
 }
 
 export function subscribeOffline(listener: () => void): () => void {
@@ -112,6 +128,16 @@ export function initOffline(): Promise<void> {
       entriesById: new Map(entries.map((e) => [e.id, e])),
     }
     sortedCache = null
+    // Counts mirrored in by another tab can be stale relative to the
+    // persisted read flags — hydration is the convergence point: recompute
+    // every feed from the hydrated entries and persist whatever drifted.
+    const persisted = new Map(feeds.map((f) => [f.id, f]))
+    const healed = recountFeeds([...replica.feedsById.keys()])
+    const drifted = healed.filter((f) => {
+      const before = persisted.get(f.id)
+      return !!before && (before.total !== f.total || before.unread !== f.unread)
+    })
+    if (drifted.length > 0) await db.putFeeds(drifted)
     await recountPending()
     await db.setMeta('lastSyncAt', undefined) // legacy server-sync cursor — retired with the old client/server split
     setStatus(navigator.onLine ? 'idle' : 'offline')
@@ -321,34 +347,57 @@ function recountFeeds(xmlUrls: Iterable<string>): StoredFeed[] {
 
 const READ_STATE_CHANNEL = 'readly-read-state'
 
-interface ReadStateMessage {
-  read: boolean
-  uuids: string[]
-}
+/** Cross-tab messages: `read-state` mirrors a local mark commit (the sender
+ *  already wrote IDB); `data-changed` announces a pull that absorbed rows —
+ *  the sender's walk stamped the SHARED probe markers, so receivers must
+ *  bypass the probe short-circuit once. Messages without `kind` are
+ *  pre-union read-state payloads (mixed-version tolerance). */
+type ChannelMessage = { kind: 'read-state'; read: boolean; uuids: string[] } | { kind: 'data-changed' }
 
 function attachBroadcastChannel(): void {
   if (channel || typeof BroadcastChannel === 'undefined') return // jsdom / old browsers
   channel = new BroadcastChannel(READ_STATE_CHANNEL)
-  channel.onmessage = (ev: MessageEvent) => applyRemoteReadState(ev.data)
+  channel.onmessage = (ev: MessageEvent) => {
+    const kind = (ev.data as { kind?: unknown } | null | undefined)?.kind
+    if (kind === 'data-changed') {
+      forcedPullNext = true
+      void pullSync() // a sibling pulled new data — catch up immediately
+      return
+    }
+    applyRemoteReadState(ev.data)
+  }
 }
 
 /** Announce a local commit to the other tabs on this device. */
 function broadcastReadState(read: boolean, uuids: string[]): void {
   if (!channel) return
   try {
-    channel.postMessage({ read, uuids: [...uuids] } satisfies ReadStateMessage)
+    channel.postMessage({ kind: 'read-state', read, uuids: [...uuids] } satisfies ChannelMessage)
   } catch {
     /* structured-clone edge — the flags still live in this tab's IDB */
+  }
+}
+
+/** Announce a pull that changed data: the sibling tabs' probes live in the
+ *  same IDB and were stamped by THIS walk, so their probe-equal pull would
+ *  short-circuit and never see the new rows. */
+function broadcastDataChanged(): void {
+  if (!channel) return
+  try {
+    channel.postMessage({ kind: 'data-changed' } satisfies ChannelMessage)
+  } catch {
+    /* structured-clone edge — the next data-changing pull pings again */
   }
 }
 
 /** Another tab committed read flags (it already wrote IDB): mirror them into
  *  THIS tab's in-memory replica, recount the affected feeds, re-derive the
  *  caches. Memory-only on purpose — writing IDB here would race the tab that
- *  owns the commit. */
+ *  owns the commit. Pre-union payloads without `kind` land here too and are
+ *  validated the same way. */
 function applyRemoteReadState(msg: unknown): void {
   if (!msg || typeof msg !== 'object') return
-  const m = msg as Partial<ReadStateMessage>
+  const m = msg as { read?: unknown; uuids?: unknown }
   if (typeof m.read !== 'boolean' || !Array.isArray(m.uuids)) return
   const affectedFeeds = new Set<string>()
   for (const uuid of m.uuids) {
@@ -396,19 +445,21 @@ async function doDrain(): Promise<void> {
 async function flushLoop(): Promise<void> {
   for (;;) {
     if (!db) return
-    const op = (await db.getAllOps())[0]
-    if (!op) {
-      await recountPending()
-      return
-    }
     try {
+      const op = (await db.getAllOps())[0]
+      if (!op) {
+        await recountPending()
+        return
+      }
       await applyLocalMark(op.kind === 'read', op.uuids, { force: true })
       await db.deleteOps([op.seq as number])
       pending = Math.max(0, pending - 1)
       emit()
       broadcastReadState(op.kind === 'read', op.uuids)
     } catch {
-      // storage failure — leave the op in place; the next trigger retries
+      // storage failure (queue read or apply) — leave the op in place; the
+      // next trigger retries. Inside the try so a failing getAllOps surfaces
+      // here instead of rejecting drainOutbox into void-ed chains.
       setStatus('error')
       return
     }
@@ -454,6 +505,7 @@ async function doPull(): Promise<void> {
     const changed = await syncFromPlatform(store)
     if (changed > 0) {
       emit()
+      broadcastDataChanged() // siblings must re-pull — this walk stamped the shared probes
       pullListener?.() // re-derive react-query caches from the replica
     }
     setStatus('idle')
@@ -462,6 +514,11 @@ async function doPull(): Promise<void> {
       setStatus('auth-expired') // the platform itself said so — show login
       return
     }
+    // Another request may have paused us auth-expired while THIS pull died
+    // with a plain failure (e.g. an explicit 401 on the csrf-refresh path in
+    // api.ts raised the api-layer signal mid-flight) — never downgrade that
+    // verdict to a generic error.
+    if (currentStatus() === 'auth-expired') return
     setStatus(navigator.onLine ? 'error' : 'offline')
   }
 }
@@ -531,7 +588,9 @@ function feedFromRow(row: MemoFactRow): ParsedFeed | null {
   }
 }
 
-/** "<feed xml_url>\n<entry_id>" — the platform identity chain. */
+/** "<feed xml_url>\n<entry_id>" — the platform identity chain. The \n join
+ *  can theoretically alias two chains if a feed's xml_url contained a
+ *  newline — practically impossible (URLs), noted for completeness. */
 function entryKey(feed: string, entryId: string): string {
   return `${feed}\n${entryId}`
 }
@@ -581,17 +640,24 @@ function absorbEntry(
 async function syncFromPlatform(store: OfflineBackend): Promise<number> {
   let changed = 0
 
+  // A sibling's data-changed ping: its walk already stamped the shared probe
+  // markers, so read-and-clear the force flag and skip the probe short-
+  // circuit once — the walks themselves still respect the high-water stop
+  // rule, so a forced round with nothing new stays cheap.
+  const forced = forcedPullNext
+  forcedPullNext = false
+
   // Subscriptions: a page or two at personal scale — full refetch whenever
   // the probe moved, and wholesale replace (subscriptions can vanish).
   const feedProbe = await api.factProbe('Subscription')
-  if (!probeSame(await store.getMeta('feedProbe'), feedProbe)) {
+  if (forced || !probeSame(await store.getMeta('feedProbe'), feedProbe)) {
     changed += await replaceFeeds(store)
     await store.setMeta('feedProbe', feedProbe)
   }
 
   // Entries: newest-first top-up walk under a persisted high-water mark.
   const entryProbe = await api.factProbe('Entry')
-  if (!probeSame(await store.getMeta('entryProbe'), entryProbe)) {
+  if (forced || !probeSame(await store.getMeta('entryProbe'), entryProbe)) {
     const walk = await topUpEntries(store)
     changed += walk.absorbed
     // Only a COMPLETED walk may persist the probe: an interrupted or
@@ -647,8 +713,10 @@ async function replaceFeeds(store: OfflineBackend): Promise<number> {
 }
 
 /** Newest-first top-up walk over Entry facts. Absorbs every UNKNOWN row into
- *  the replica (+ dirty-only IDB writes); KNOWN rows are skipped and keep
- *  their LOCAL read flag (Entry facts are immutable; read state lives here).
+ *  the replica (+ dirty-only IDB writes — the flush runs in `finally`, so an
+ *  interrupted walk still persists what it absorbed); KNOWN rows are skipped
+ *  and keep their LOCAL read flag (Entry facts are immutable; read state
+ *  lives here).
  *
  *  Stop rule — a persisted high-water mark, NOT "stop at the first
  *  all-known page". That server rule is only sound for an in-memory cache:
@@ -680,43 +748,77 @@ async function topUpEntries(store: OfflineBackend): Promise<{ absorbed: number; 
   const dirtyEntries = new Map<string, StoredEntry>()
   const affectedFeeds = new Set<string>()
 
-  await api.queryFacts('Entry', ({ results }: FactQueryPage) => {
-    pages++
-    for (const row of results) {
-      const realized = typeof row.realized_at === 'string' ? row.realized_at : ''
-      const ts = realized ? entryTimestamp(realized) : 0
-      if (ts > newestSeenMs) {
-        newestSeenMs = ts
-        newestSeen = realized
+  let walkError: unknown = null
+  let flushError: unknown = null
+  try {
+    await api.queryFacts('Entry', ({ results }: FactQueryPage) => {
+      pages++
+      for (const row of results) {
+        const realized = typeof row.realized_at === 'string' ? row.realized_at : ''
+        const ts = realized ? entryTimestamp(realized) : 0
+        if (ts > newestSeenMs) {
+          newestSeenMs = ts
+          newestSeen = realized
+        }
+        // ts=0 (realized_at absent/unparseable) never stops the walk: the
+        // platform orders NULLs last in a DESC query, so such a row is the
+        // tail and absorbing it is strictly safer than stopping on it.
+        // (Platform timestamps are ISO — isodatetime — so ts=0 is defensive
+        // only.)
+        if (ts !== 0 && ts < highWaterMs) return false // strictly older — the rest was covered
+        if (replica.entriesById.has(row.uuid)) continue // known — local read flag wins
+        const next = absorbEntry(row, keyIndex)
+        if (!next) continue
+        replica.entriesById.set(next.uuid, next)
+        keyIndex.set(entryKey(next.feed, next.entryId), next)
+        dirtyEntries.set(next.uuid, next)
+        affectedFeeds.add(next.feed)
+        absorbed++
       }
-      if (ts < highWaterMs) return false // strictly older — the rest was covered
-      if (replica.entriesById.has(row.uuid)) continue // known — local read flag wins
-      const next = absorbEntry(row, keyIndex)
-      if (!next) continue
-      replica.entriesById.set(next.uuid, next)
-      keyIndex.set(entryKey(next.feed, next.entryId), next)
-      dirtyEntries.set(next.uuid, next)
-      affectedFeeds.add(next.feed)
-      absorbed++
+      if (pages >= MAX_PAGES) {
+        cutByPageBound = true
+        return false
+      }
+      return true
+    })
+  } catch (e) {
+    walkError = e
+  } finally {
+    // The flush must run even when the walk threw mid-flight: rows absorbed
+    // before the throw are already in the replica, and leaving them
+    // memory-only would lose them on reload while the retry walk treats
+    // them as known and stamps the probe. The write set is rebuilt from the
+    // LIVE replica (not the absorb-time captures) so a mark committed
+    // mid-walk — whose object is fresher — is never reverted by a stale row.
+    if (dirtyEntries.size > 0) {
+      try {
+        const rows = [...dirtyEntries.keys()]
+          .map((id) => replica.entriesById.get(id))
+          .filter((e): e is StoredEntry => Boolean(e))
+        if (rows.length > 0) {
+          sortedCache = null
+          if (db) await db.putEntries(rows)
+        }
+        const touchedFeeds = recountFeeds(affectedFeeds)
+        if (db && touchedFeeds.length > 0) await db.putFeeds(touchedFeeds)
+      } catch (e) {
+        flushError = e
+      }
     }
-    if (pages >= MAX_PAGES) {
-      cutByPageBound = true
-      return false
-    }
-    return true
-  })
-
-  const completed = !cutByPageBound
-  if (dirtyEntries.size > 0) {
-    sortedCache = null
-    if (db) await db.putEntries([...dirtyEntries.values()])
-    const touchedFeeds = recountFeeds(affectedFeeds)
-    if (db && touchedFeeds.length > 0) await db.putFeeds(touchedFeeds)
   }
-  // A completed walk (reached old rows, exhausted, or no entries at all)
-  // stamps the high-water with the newest realized_at seen; an interrupted
-  // or MAX_PAGES-cut walk leaves it so the next pull walks again.
-  if (completed) await store.setMeta('entryHighWater', newestSeen || undefined)
+
+  // A COMPLETED walk (reached old rows, exhausted, or no entries at all —
+  // and with a successful flush) stamps the high-water with the newest
+  // realized_at seen; an interrupted, MAX_PAGES-cut, or unpersisted walk
+  // leaves it so the next pull walks again. A probe move caused by a
+  // DELETION (total drops, newest row unchanged or gone) must never rewind
+  // the mark — stamp only when it would move forward.
+  const completed = !walkError && !flushError && !cutByPageBound
+  if (completed && newestSeenMs >= highWaterMs) {
+    await store.setMeta('entryHighWater', newestSeen || undefined)
+  }
+  if (walkError !== null) throw walkError
+  if (flushError !== null) throw flushError
   return { absorbed, completed }
 }
 
@@ -818,6 +920,7 @@ export async function __resetOfflineForTests(): Promise<void> {
   status = 'booting'
   pending = 0
   lastAuthProbe = 0
+  forcedPullNext = false
   readyPromise = null
   draining = null
   pulling = null

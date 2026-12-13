@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { SW_SCOPE, SW_URL } from '../src/lib/base.js'
-import { isBroaderScope, registerServiceWorker, unregisterBroaderWorkers } from '../src/lib/sw-register.js'
+import { isBroaderScope, isOurWorkerScript, registerServiceWorker, unregisterBroaderWorkers } from '../src/lib/sw-register.js'
 
 // Registrations always share the page's origin — the comparison keys on it.
 const ORIGIN = window.location.origin
@@ -8,12 +8,15 @@ const OURS = `${ORIGIN}${SW_SCOPE}`
 
 type FakeRegistration = ServiceWorkerRegistration & { unregister: ReturnType<typeof vi.fn> }
 
-function registration(scope: string, outcome: boolean | Error = true): FakeRegistration {
+/** A fake registration; `scriptURL` mounts a worker instance on `active` —
+ *  absent, the registration is script-less (nothing installed yet). */
+function registration(scope: string, scriptURL?: string, outcome: boolean | Error = true): FakeRegistration {
   const unregister = vi.fn(async () => {
     if (outcome instanceof Error) throw outcome
     return outcome
   })
-  return { scope, unregister } as unknown as FakeRegistration
+  const active = scriptURL ? { scriptURL } : null
+  return { scope, unregister, active } as unknown as FakeRegistration
 }
 
 function installServiceWorkerContainer(regs: ServiceWorkerRegistration[]) {
@@ -46,12 +49,29 @@ describe('isBroaderScope', () => {
   })
 })
 
+describe('isOurWorkerScript', () => {
+  it('accepts the legacy root worker and anything under the app prefix, on our origin', () => {
+    expect(isOurWorkerScript(`${ORIGIN}/sw.js`, OURS)).toBe(true) // the legacy root worker
+    expect(isOurWorkerScript(`${ORIGIN}/apps/readly/sw.js`, OURS)).toBe(true) // our own worker
+    expect(isOurWorkerScript(`${ORIGIN}/apps/readly/assets/index.js`, OURS)).toBe(true)
+  })
+
+  it('refuses foreign scripts, other origins, and script-less registrations', () => {
+    expect(isOurWorkerScript(`${ORIGIN}/platform-sw.js`, OURS)).toBe(false) // a future platform-level root worker
+    expect(isOurWorkerScript(`${ORIGIN}/apps/other-app/sw.js`, OURS)).toBe(false) // sibling
+    expect(isOurWorkerScript('https://else.example.com/sw.js', OURS)).toBe(false)
+    expect(isOurWorkerScript(undefined, OURS)).toBe(false)
+    expect(isOurWorkerScript(null, OURS)).toBe(false)
+    expect(isOurWorkerScript('not a url', OURS)).toBe(false)
+  })
+})
+
 describe('unregisterBroaderWorkers', () => {
-  it('unregisters only the broader registrations and counts the ones that went', async () => {
-    const legacy = registration(`${ORIGIN}/`)
-    const sibling = registration(`${ORIGIN}/apps/other-app/`)
-    const ours = registration(OURS)
-    const stuck = registration(`${ORIGIN}/apps/`, new Error('nope'))
+  it('unregisters only the broader registrations carrying OUR script and counts the ones that went', async () => {
+    const legacy = registration(`${ORIGIN}/`, `${ORIGIN}/sw.js`)
+    const sibling = registration(`${ORIGIN}/apps/other-app/`, `${ORIGIN}/apps/other-app/sw.js`)
+    const ours = registration(OURS, `${ORIGIN}/apps/readly/sw.js`)
+    const stuck = registration(`${ORIGIN}/`, `${ORIGIN}/sw.js`, new Error('nope'))
 
     expect(await unregisterBroaderWorkers([legacy, sibling, ours, stuck], OURS)).toBe(1)
     expect(legacy.unregister).toHaveBeenCalledTimes(1)
@@ -59,11 +79,24 @@ describe('unregisterBroaderWorkers', () => {
     expect(sibling.unregister).not.toHaveBeenCalled()
     expect(ours.unregister).not.toHaveBeenCalled()
   })
+
+  it('evicts the legacy root worker and our own stray, but never a foreign or script-less broader registration', async () => {
+    const legacyRoot = registration(`${ORIGIN}/`, `${ORIGIN}/sw.js`)
+    const ourStray = registration(`${ORIGIN}/`, `${ORIGIN}/apps/readly/sw.js`)
+    const platform = registration(`${ORIGIN}/`, `${ORIGIN}/platform-sw.js`) // hypothetical platform-level worker
+    const scriptless = registration(`${ORIGIN}/`) // no worker instance yet
+
+    expect(await unregisterBroaderWorkers([legacyRoot, ourStray, platform, scriptless], OURS)).toBe(2)
+    expect(legacyRoot.unregister).toHaveBeenCalledTimes(1)
+    expect(ourStray.unregister).toHaveBeenCalledTimes(1)
+    expect(platform.unregister).not.toHaveBeenCalled() // evicting it would kill every sibling's shell
+    expect(scriptless.unregister).not.toHaveBeenCalled()
+  })
 })
 
 describe('registerServiceWorker', () => {
   it('unregisters the legacy root worker BEFORE registering the path-scoped one', async () => {
-    const legacy = registration(`${ORIGIN}/`)
+    const legacy = registration(`${ORIGIN}/`, `${ORIGIN}/sw.js`)
     const { register, getRegistrations } = installServiceWorkerContainer([legacy])
 
     await registerServiceWorker()
@@ -76,7 +109,7 @@ describe('registerServiceWorker', () => {
   })
 
   it('still registers ours when the legacy worker refuses to unregister', async () => {
-    const legacy = registration(`${ORIGIN}/`, new Error('unregister failed'))
+    const legacy = registration(`${ORIGIN}/`, `${ORIGIN}/sw.js`, new Error('unregister failed'))
     const { register } = installServiceWorkerContainer([legacy])
 
     await registerServiceWorker()

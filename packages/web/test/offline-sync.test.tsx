@@ -317,11 +317,11 @@ describe('same-device cross-tab read flags', () => {
     await freshOffline(seededFeeds(), seededEntries())
 
     // send side: the module's own channel (attached at boot) announces marks
-    const received: Array<{ read: boolean; uuids: string[] }> = []
+    const received: Array<{ kind?: string; read?: boolean; uuids?: string[] }> = []
     const sibling = new FakeChannel('readly-read-state')
-    sibling.onmessage = (ev) => received.push(ev.data as { read: boolean; uuids: string[] })
+    sibling.onmessage = (ev) => received.push(ev.data as { kind?: string; read?: boolean; uuids?: string[] })
     await markOffline(true, ['a'])
-    expect(received).toEqual([{ read: true, uuids: ['a'] }])
+    expect(received).toEqual([{ kind: 'read-state', read: true, uuids: ['a'] }])
     sibling.close()
 
     // receive side: a sibling tab committed 'b' read (it wrote its IDB) —
@@ -353,6 +353,39 @@ describe('same-device cross-tab read flags', () => {
     await settle()
     expect(listener).not.toHaveBeenCalled()
     expect(replicaEntryDetail('a')?.read).toBe(false)
+    mirror.close()
+  })
+
+  it('a sibling data-changed ping forces a walk the same probe would short-circuit', async () => {
+    await freshOffline([feed({ total: 2, unread: 2 })], [entry('a'), entry('b')])
+    // the sibling tab walked first: its absorbed row AND both markers live
+    // in the SHARED store, so this tab's probes read "same" — without the
+    // ping this tab would short-circuit forever and never see the new row
+    await sharedDb().setMeta('feedProbe', probe(1, 'feed-uuid'))
+    await sharedDb().setMeta('entryProbe', probe(3, 'c'))
+    await sharedDb().setMeta('entryHighWater', T3)
+    mockProbes(probe(1, 'feed-uuid'), probe(3, 'c'))
+    mockWalk([page([subscriptionFact()], 1)], [page([entryFact('c', { realizedAt: T3 })], 3)])
+
+    await pullSync()
+    expect(api.queryFacts).not.toHaveBeenCalled() // probe-equal pull short-circuited
+
+    const listener = vi.fn()
+    setPullListener(listener)
+    const mirror = new FakeChannel('readly-read-state')
+    mirror.postMessage({ kind: 'data-changed' }) // the sibling's pull announces itself
+    await settle()
+
+    expect(getOfflineSnapshot().status).toBe('idle')
+    expect(vi.mocked(api.queryFacts).mock.calls.length).toBeGreaterThan(0) // forced past the short-circuit
+    expect(replicaEntryDetail('c')).not.toBeNull() // the sibling's row is now local too
+    expect((await sharedDb().getAllEntries()).some((r) => r.id === 'c')).toBe(true)
+    expect(replicaFeedsPayload().feeds[0]).toMatchObject({ total: 3, unread: 3 })
+    expect(await sharedDb().getMeta('entryProbe')).toEqual(probe(3, 'c'))
+    // the forced walk still respected the high-water stop rule (row at the
+    // mark) and re-stamped the same markers
+    expect(await sharedDb().getMeta('entryHighWater')).toBe(T3)
+    expect(listener).toHaveBeenCalledTimes(1)
     mirror.close()
   })
 })
@@ -498,6 +531,112 @@ describe('pull — probe-guarded top-up walk', () => {
     expect(replicaEntryDetail('deep')).not.toBeNull()
     expect(await sharedDb().getMeta('entryProbe')).toEqual(probe(2, 'a'))
     expect(await sharedDb().getMeta('entryHighWater')).toBe(T2) // newest row seen, not the deep one
+  })
+
+  it('an interrupted walk still persists the rows it absorbed (flush runs in finally)', async () => {
+    await freshOffline([feed({ total: 1, unread: 1 })], [entry('a')])
+    await sharedDb().setMeta('feedProbe', probe(1, 'feed-uuid'))
+    await sharedDb().setMeta('entryProbe', probe(1, 'a'))
+    mockProbes(probe(1, 'feed-uuid'), probe(3, 'c')) // probe moved — walk starts
+    // page 1 absorbs TWO new rows, then the page-2 fetch dies mid-walk
+    vi.mocked(api.queryFacts).mockImplementation(async (type, onPage) => {
+      if (type !== 'Entry') return 3
+      await onPage(page([entryFact('c', { realizedAt: T3 }), entryFact('d', { realizedAt: T2 })], 3))
+      throw new TypeError('mid-walk death')
+    })
+
+    await pullSync()
+    expect(getOfflineSnapshot().status).toBe('error')
+    // the flush ran despite the throw: both absorbed rows are durable, and
+    // the affected feed was recounted — the old flush-after-await skipped
+    // all of this, and the retry walk then stamped the probe over memory-
+    // only rows that a reload wiped
+    const rows = await sharedDb().getAllEntries()
+    expect(rows.find((r) => r.id === 'c')).toMatchObject({ read: false })
+    expect(rows.find((r) => r.id === 'd')).toMatchObject({ read: false })
+    expect((await sharedDb().getAllFeeds())[0]).toMatchObject({ total: 3, unread: 3 })
+    expect(await sharedDb().getMeta('entryHighWater')).toBeUndefined() // not completed — no stamp
+    expect(await sharedDb().getMeta('entryProbe')).toEqual(probe(1, 'a'))
+
+    // the retry walk sees the rows as known, completes, and stamps the probe
+    mockWalk(
+      [page([subscriptionFact()], 3)],
+      [page([entryFact('c', { realizedAt: T3 }), entryFact('d', { realizedAt: T2 })], 3)],
+    )
+    await pullSync()
+    expect(await sharedDb().getMeta('entryProbe')).toEqual(probe(3, 'c'))
+    expect(await sharedDb().getMeta('entryHighWater')).toBe(T3)
+
+    // reload: the rows survive because they came from IDB, not the old
+    // walk's memory
+    await __resetOfflineForTests()
+    await initOffline()
+    await settle()
+    expect(replicaEntryDetail('c')).not.toBeNull()
+    expect(replicaEntryDetail('d')).not.toBeNull()
+    expect(replicaFeedsPayload().totals).toMatchObject({ feeds: 1, entries: 3 })
+  })
+
+  it('the walk-end flush rebuilds from the live replica — a mid-walk mark is not reverted', async () => {
+    await freshOffline([feed({ total: 2, unread: 2 })], [entry('a'), entry('b')])
+    await sharedDb().setMeta('feedProbe', probe(1, 'feed-uuid'))
+    mockProbes(probe(1, 'feed-uuid'), probe(3, 'c'))
+    const gate = deferred<void>()
+    vi.mocked(api.queryFacts).mockImplementation(async (type, onPage) => {
+      if (type !== 'Entry') return 3
+      await onPage(page([entryFact('c', { realizedAt: T3 })], 3)) // c absorbed into the replica
+      await gate.promise // hold the walk before page 2 resolves
+      await onPage(page([entryFact('a', { realizedAt: T1 })], 3))
+      return 3
+    })
+
+    const pulling = pullSync()
+    await settle() // page 1 absorbed; the walk is parked on the gate
+    await markOffline(true, ['c']) // flips c in the replica AND persists it read:true
+    gate.resolve()
+    await pulling
+
+    // the flush rebuilt the write set from the LIVE replica — c's fresher
+    // object (read:true) went to IDB, not the stale absorb-time capture
+    expect(replicaEntryDetail('c')?.read).toBe(true)
+    expect((await sharedDb().getAllEntries()).find((r) => r.id === 'c')?.read).toBe(true)
+    expect(replicaFeedsPayload().feeds[0]).toMatchObject({ total: 3, unread: 2 }) // c read, a+b unread
+  })
+
+  it('a deletion-shaped probe move never rewinds the high-water mark', async () => {
+    await freshOffline([feed({ total: 2, unread: 2 })], [entry('a'), entry('b')])
+    await sharedDb().setMeta('feedProbe', probe(1, 'feed-uuid'))
+    await sharedDb().setMeta('entryHighWater', T2) // a previous complete walk saw up to b@T2
+    await sharedDb().setMeta('entryProbe', probe(2, 'b'))
+    // the platform DELETED the newest row: total dropped AND the newest uuid
+    // moved back — the probe moved, but stamping the walk head would rewind
+    // the mark behind already-covered rows
+    mockProbes(probe(1, 'feed-uuid'), probe(1, 'a'))
+    mockWalk([], [page([entryFact('a', { realizedAt: T1 })], 1)])
+
+    await pullSync()
+    expect(await sharedDb().getMeta('entryProbe')).toEqual(probe(1, 'a')) // completed walk stamps the probe
+    expect(await sharedDb().getMeta('entryHighWater')).toBe(T2) // never rewinds
+    expect(getOfflineSnapshot().status).toBe('idle')
+  })
+
+  it('a row without a usable realized_at is absorbed, not treated as past the mark', async () => {
+    await freshOffline([feed({ total: 2, unread: 2 })], [entry('a'), entry('b')])
+    await sharedDb().setMeta('feedProbe', probe(1, 'feed-uuid'))
+    await sharedDb().setMeta('entryHighWater', T2)
+    await sharedDb().setMeta('entryProbe', probe(2, 'b'))
+    // a NEW row with no realized_at (ts=0): the platform orders NULLs last
+    // in a DESC query, so it is the tail — the stop rule must absorb it, not
+    // end the walk on it
+    mockProbes(probe(1, 'feed-uuid'), probe(3, 'b'))
+    mockWalk([], [page([entryFact('b', { realizedAt: T2 }), { ...entryFact('tail'), realized_at: null }], 3)])
+
+    await pullSync()
+    expect(replicaEntryDetail('tail')).not.toBeNull()
+    expect((await sharedDb().getAllEntries()).some((r) => r.id === 'tail')).toBe(true)
+    expect(replicaFeedsPayload().feeds[0]).toMatchObject({ total: 3, unread: 3 })
+    expect(await sharedDb().getMeta('entryHighWater')).toBe(T2) // the ts=0 tail never became the walk head
+    expect(await sharedDb().getMeta('entryProbe')).toEqual(probe(3, 'b'))
   })
 
   it('the first pull with no high-water mark walks to exhaustion', async () => {

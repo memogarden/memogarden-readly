@@ -26,7 +26,12 @@ export function SyncStatus() {
         <div className="sync-banner" data-kind="auth" role="status">
           <span className="sync-banner-text">
             Sign in to MemoGarden
-            {snap.pending > 0 ? ` — ${snap.pending} change${snap.pending === 1 ? '' : 's'} queued.` : ' — reading offline.'}
+            {/* marks commit locally (nothing queues behind auth), so pending
+                > 0 here means crash leftovers or wedged storage — replay,
+                not queued changes */}
+            {snap.pending > 0
+              ? ` — ${snap.pending} local change${snap.pending === 1 ? '' : 's'} to replay.`
+              : ' — reading offline.'}
           </span>
           <LoginPanel />
         </div>

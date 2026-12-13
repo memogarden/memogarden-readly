@@ -5,9 +5,15 @@
  *  Legacy migration — readly used to live at the origin root behind a
  *  scope-`/` worker (v3). On the same-origin cutover that worker still
  *  controls /apps/readly/*, and its navigation race can keep serving the
- *  stale root shell. So every registration whose scope is BROADER than ours
- *  is unregistered before ours is (re)registered. Sibling apps' workers
- *  (/apps/<other-slug>/) are not broader and are left alone.
+ *  stale root shell. So every registration that is BOTH broader-scoped than
+ *  ours AND carries OUR worker script (exactly the legacy root sw.js, or
+ *  anything under the app prefix) is unregistered before ours is
+ *  (re)registered. The script-URL gate matters: a future platform-level
+ *  root worker would ALSO be broader-scoped, and evicting it on every load
+ *  would take every sibling app's offline shell down with it — scope alone
+ *  cannot tell those apart. A registration with no script URL yet, or a
+ *  foreign script, is never eligible. Sibling apps' workers
+ *  (/apps/<other-slug>/) are not broader and are left alone either way.
  *
  *  Only runs once the NEW shell has loaded — a device still being served the
  *  old shell by the legacy worker needs the operator cutover steps (direct
@@ -30,9 +36,36 @@ export function isBroaderScope(scope: string, ourScope: string): boolean {
   return ours.href.startsWith(theirs.href) && theirs.href !== ours.href
 }
 
-/** Unregister every registration broader than `ourScope`. Resolves with how
- *  many were removed; one that fails to unregister is left for the next boot
- *  rather than blocking our own registration. */
+/** True when a registration's worker script is OURS: exactly the legacy
+ *  readly root worker (`<origin>/sw.js`) or anything under the app prefix —
+ *  on our origin only. `ourScope` supplies the app origin. A script-less
+ *  registration (no worker instance yet) or a foreign script (e.g. a
+ *  hypothetical platform-level root worker) is never ours: eviction must
+ *  leave it alone. */
+export function isOurWorkerScript(scriptUrl: string | null | undefined, ourScope: string): boolean {
+  if (!scriptUrl) return false
+  let url: URL
+  let ours: URL
+  try {
+    url = new URL(scriptUrl)
+    ours = new URL(ourScope)
+  } catch {
+    return false
+  }
+  if (url.origin !== ours.origin) return false
+  return url.href === `${ours.origin}/sw.js` || url.href.startsWith(ours.href)
+}
+
+/** The script URL of whichever worker instance the registration currently
+ *  holds, or null when it has none yet. */
+function workerScriptUrl(reg: ServiceWorkerRegistration): string | null {
+  return reg.active?.scriptURL ?? reg.waiting?.scriptURL ?? reg.installing?.scriptURL ?? null
+}
+
+/** Unregister every registration that is both broader than `ourScope` and
+ *  carries OUR worker script. Resolves with how many were removed; one that
+ *  fails to unregister is left for the next boot rather than blocking our
+ *  own registration. */
 export async function unregisterBroaderWorkers(
   regs: readonly ServiceWorkerRegistration[],
   ourScope: string,
@@ -40,6 +73,7 @@ export async function unregisterBroaderWorkers(
   let removed = 0
   for (const reg of regs) {
     if (!isBroaderScope(reg.scope, ourScope)) continue
+    if (!isOurWorkerScript(workerScriptUrl(reg), ourScope)) continue
     try {
       if (await reg.unregister()) removed += 1
     } catch {
