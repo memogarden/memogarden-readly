@@ -516,10 +516,6 @@ li.selected .entry-row {
   color: var(--ink-soft);
 }
 
-.sync-banner[data-kind='quarantine'] .sync-banner-text {
-  color: #b3543f;
-}
-
 .sync-banner .text-btn {
   font-size: 13px;
 }
