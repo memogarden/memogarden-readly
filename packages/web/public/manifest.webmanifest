@@ -2,17 +2,17 @@
   "name": "readly",
   "short_name": "readly",
   "description": "RSS reader on MemoGarden",
-  "start_url": "/",
-  "scope": "/",
-  "id": "/",
+  "start_url": "/apps/readly/",
+  "scope": "/apps/readly/",
+  "id": "/apps/readly/",
   "display": "standalone",
   "launch_handler": { "client_mode": "focus-existing" },
   "background_color": "#f7f6f2",
   "theme_color": "#2e7d32",
   "icons": [
-    { "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" },
-    { "src": "/icons/icon-512.png", "sizes": "512x512", "type": "image/png" },
-    { "src": "/icons/maskable-192.png", "sizes": "192x192", "type": "image/png", "purpose": "maskable" },
-    { "src": "/icons/maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+    { "src": "/apps/readly/icons/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/apps/readly/icons/icon-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "/apps/readly/icons/maskable-192.png", "sizes": "192x192", "type": "image/png", "purpose": "maskable" },
+    { "src": "/apps/readly/icons/maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
   ]
 }
