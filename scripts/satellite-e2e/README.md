@@ -34,17 +34,39 @@ phone pass is parent-owned). ONE node process, TWO servers:
 ```
 cd <this worktree root>
 npm run build -w @readly/web          # skip if packages/web/dist is current
-node scripts/satellite-e2e/server.mjs # then open http://localhost:8746/apps/readly/
+node scripts/satellite-e2e/server.mjs # page on :8746, satellite on :7401
 ```
 
-Browser: run Playwright with `ignoreHTTPSErrors` (self-signed satellite
-cert). Chrome 137+ may prompt for Local Network Access on the first
-loopback fetch — approve it; Playwright contexts can also try
-`grantPermissions(['local-network-access'])` (the legacy permission name;
-the lib queries `loopback-network` first and falls back to this legacy
-alias, per the lib's LNA module). Open the page at the `localhost`
-HOSTNAME (not `127.0.0.1`) — the Origin allowlist matches
-`http://localhost:<PAGE_PORT>`.
+### The gate: drive.mjs
+
+`node scripts/satellite-e2e/drive.mjs` (second terminal; rig must be
+running) walks the four steps in a REAL system Chrome
+(`channel: 'chrome'`, fresh non-persistent context,
+`ignoreHTTPSErrors: true` — the self-signed satellite cert makes the
+loopback fetch unusable from a context that cannot ignore cert errors,
+gate-run finding 3), asserts each step's panel state, saves a screenshot
+per step into `.scratch/shots/`, and prints a PASS/FAIL line per step plus
+a final GATE PASS/FAIL (exit code). Env: `PAGE_URL`, `HEADLESS=0` to
+watch, `SHOTS_DIR`, `PLAYWRIGHT_DIR` (module override; default searches
+known local playwright installs — readly itself carries no
+browser-automation dependency).
+
+### Cookie priming (gate-run findings 1 + 2)
+
+Every rig response (page document, `/` redirect, session stub, mint
+answers incl. 403) ensures the `mg_app_csrf` cookie is present AND equals
+the rig's token — a cookie of the same name persisted from the REAL
+platform in a reused browser profile is overwritten, not trusted, so it
+can never wedge a mint. Consequences:
+- A fresh page mints first-click: the document response primes the
+  cookie, so no warm-up request is needed.
+- A page already open BEFORE the cookie changed may hold a stale JS view
+  (the composition reads the live cookie per click, and the SW may serve
+  repeat navigations from its precache without a server round-trip): if a
+  mint 403s once, the 403 answer itself resets the cookie — click Mint
+  again; or fetch `/auth/session` / hard-reload to re-prime.
+- drive.mjs is immune (fresh context every run): mint → recognize →
+  enqueue → drain-state in order, first click each.
 
 Env overrides: `PAGE_PORT` (8746), `SAT_PORT` (7401; if taken, use a free
 port AND open the app with the fragment `#sat-port=<port>` — discovery's

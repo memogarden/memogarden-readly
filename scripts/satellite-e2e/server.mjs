@@ -293,12 +293,20 @@ const MIME = {
   '.txt': 'text/plain; charset=utf-8',
 }
 
-/** Ensures the rig's CSRF cookie exists (the composition module reads it
- *  via cachedCsrfToken()). Returns extra Set-Cookie headers, if any. */
+/** Ensures the rig's CSRF cookie is present AND is THIS rig's token (the
+ *  composition module reads the live cookie via cachedCsrfToken()). Presence
+ *  alone is not enough — a reused browser profile can carry a cookie of the
+ *  same name from the REAL platform (gate-run finding 1), which would wedge
+ *  every mint (the stub's echo check compares values). A mismatching cookie
+ *  is overwritten here and on the 403 mint answer, so the next click heals. */
 function csrfCookieHeaders(req) {
   const cookie = req.headers.cookie ?? ''
-  const has = cookie.split(';').some((c) => c.trim().startsWith(`${CSRF_COOKIE}=`))
-  return has ? [] : [`${CSRF_COOKIE}=${CSRF_TOKEN}; Path=/; SameSite=Lax`]
+  const present = cookie
+    .split(';')
+    .map((c) => c.trim())
+    .find((c) => c.startsWith(`${CSRF_COOKIE}=`))
+  if (present === `${CSRF_COOKIE}=${CSRF_TOKEN}`) return []
+  return [`${CSRF_COOKIE}=${CSRF_TOKEN}; Path=/; SameSite=Lax`]
 }
 
 // --- PAGE server (built dist + core-lane stubs) -----------------------------
@@ -336,7 +344,12 @@ function servePage(req, res) {
   // static dist under APP_BASE (/apps/readly/ — src/lib/base.ts)
   const APP_BASE = '/apps/readly/'
   if (url.pathname === '/' || url.pathname === '/apps/readly') {
-    res.writeHead(302, { Location: APP_BASE })
+    // the redirect primes the cookie too, so entering via `/` never
+    // produces a cookieless hop (gate-run finding 2)
+    res.writeHead(302, {
+      Location: APP_BASE,
+      ...(setCookie.length > 0 ? { 'Set-Cookie': setCookie } : {}),
+    })
     res.end()
     return
   }
