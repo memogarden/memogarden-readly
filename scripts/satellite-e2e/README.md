@@ -1,0 +1,83 @@
+# Satellite E2E rig (desktop half)
+
+Drives the readly PWA's MG-satellite lane end-to-end in a real desktop
+browser (impl-spec phase3 §5.b item 4; the desktop half of §5.d — the
+phone pass is parent-owned). ONE node process, TWO servers:
+
+- **Page server** `http://localhost:<PAGE_PORT>` (default 8746) — serves
+  the BUILT readly dist at `/apps/readly/` (`APP_BASE`, `src/lib/base.ts`)
+  plus the same-origin core-lane stubs:
+  - `POST /mg/satellite-capability` — returns a REAL capability document,
+    signed LIVE by the §12 vector instance seed through the vendored lib's
+    canonical builder (seed → Ed25519 key via the RFC 8410 PKCS8 prefix
+    wrapper, the lib's own test-helper pattern). Requires the rig's
+    `X-MG-CSRF` double-submit echo.
+  - `GET /auth/session` — 200 session + sets `mg_app_csrf` (every page
+    response ensures the cookie, so `cachedCsrfToken()` finds it).
+  - Note: the app's normal `POST /mg` data queries are NOT stubbed — the
+    feed sidebar shows its error/empty states; the satellite panel is the
+    surface under test.
+- **Mock satellite** `https://127.0.0.1:<SAT_PORT>` (default 7401, the
+  named provisional default) — §7 identity + §2c outbox/drain-state with
+  the §12 VECTOR keys/documents, proof signed over the LIVE nonce +
+  dialled port (the lib `test/client/mock.ts` pattern). Gate order
+  Host → Origin → key_id → nonce (O8); Origin allowlist = the page origin
+  (plus `SAT_ALLOW_ORIGINS` extras); CORS on every response to allowlisted
+  origins incl. errors (O16); normative OPTIONS preflight. The outbox /
+  drain-state routes verify the capability header OFFLINE (anchor +
+  signature over the rebuilt canonical string) — a bad capability 401s
+  exactly like production. Cert: self-signed P-256 generated into
+  `.scratch/` (gitignored) via openssl on first boot.
+
+## Launch (3 lines)
+
+```
+cd <this worktree root>
+npm run build -w @readly/web          # skip if packages/web/dist is current
+node scripts/satellite-e2e/server.mjs # then open http://localhost:8746/apps/readly/
+```
+
+Browser: run Playwright with `ignoreHTTPSErrors` (self-signed satellite
+cert). Chrome 137+ may prompt for Local Network Access on the first
+loopback fetch — approve it; Playwright contexts can also try
+`grantPermissions(['local-network-access'])` (the legacy permission name;
+the lib queries `loopback-network` first and falls back to this legacy
+alias, per the lib's LNA module). Open the page at the `localhost`
+HOSTNAME (not `127.0.0.1`) — the Origin allowlist matches
+`http://localhost:<PAGE_PORT>`.
+
+Env overrides: `PAGE_PORT` (8746), `SAT_PORT` (7401; if taken, use a free
+port AND open the app with the fragment `#sat-port=<port>` — discovery's
+first candidate), `READLY_DIST`, `CAP_TTL_DAYS` (7), `SAT_ALLOW_ORIGINS`.
+
+## The four manual steps (fresh origin: Mint FIRST)
+
+The pin arrives over the verified core lane (the mint) — a fresh origin
+has no pin, so "Recognize now" honestly reports that until you mint.
+Panel: bottom-left `data-testid="satellite-panel"` — click its
+`summary` (`satellite-summary`) to open. Every outcome renders as a line;
+errors surface verbatim (`satellite-error-line`, role=alert) — no silent
+failures.
+
+1. **Mint capability** — button `data-testid="satellite-mint"` →
+   `data-testid="satellite-mint-line"`:
+   `capability minted — participant readly, expires <YYYY-MM-DDTHH:MM:SSZ>`.
+2. **Recognize now** — button `data-testid="satellite-recognize"` →
+   `data-testid="satellite-recognize-line"`:
+   `RECOGNIZED — 127.0.0.1:<SAT_PORT>` (default SAT_PORT 7401 needs no
+   fragment). Degraded/changed-key wording rides the taxonomy labels; a
+   first bad-signature tints the summary `Satellite — ALARM: …`.
+3. **Enqueue test record** — button `data-testid="satellite-enqueue"` →
+   `data-testid="satellite-enqueue-line"`:
+   `1 test record queued locally — delivery rides flush` (persists into
+   IndexedDB db `memogarden-satellite`, outbox store — durability first;
+   flush itself is a lib verb, not one of the four panel actions).
+4. **Refresh drain-state** — button `data-testid="satellite-drain"` →
+   `data-testid="satellite-drain-line"`:
+   `drain-state — pending 0, last drain never` (pending grows if you flush
+   via the console: `getSatelliteClient()` is exported from
+   `src/lib/satellite.ts`; the mock never drains, so `degraded_stale`
+   stays false).
+
+Rig log lines (page/satellite) narrate every mint, identity serve, and
+outbox/drain-state read — keep them in the E2E transcript.
