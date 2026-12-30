@@ -3,6 +3,7 @@ import { Sidebar } from './components/Sidebar.js'
 import { EntryList } from './components/EntryList.js'
 import { Reader } from './components/Reader.js'
 import { SyncStatus } from './components/SyncStatus.js'
+import { SatellitePanel } from './components/SatellitePanel.js'
 import { useEntry, useEntries, useMarkRead, useMarkUnread, type View } from './lib/hooks.js'
 
 interface ReaderHistoryState {
@@ -124,6 +125,7 @@ export default function App() {
   return (
     <div className={`app ${selected ? 'reader-open' : ''}`}>
       <SyncStatus />
+      <SatellitePanel />
       <Sidebar view={view} onSelectView={selectView} />
       <main className="list-pane">
         <header className="list-header">

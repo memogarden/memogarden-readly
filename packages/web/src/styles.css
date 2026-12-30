@@ -615,3 +615,77 @@ li.selected .entry-row {
     max-height: 42vh;
   }
 }
+
+/* --- satellite panel (MG-satellite lane, additive) ---------------------- */
+
+/* metadata hideaway docked bottom-left, mirroring the sync chip: collapsed
+   by default (presence without focus theft); an ALARM tints the summary so
+   it reads even while closed. */
+.satellite-panel {
+  position: fixed;
+  left: 12px;
+  bottom: calc(12px + env(safe-area-inset-bottom));
+  z-index: 30;
+  max-width: min(20rem, 90vw);
+  font-size: 12px;
+  color: var(--ink-soft);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.15);
+}
+
+.satellite-panel summary {
+  cursor: pointer;
+  padding: 4px 10px;
+  font-weight: 600;
+  list-style: none;
+}
+
+.satellite-panel summary::-webkit-details-marker {
+  display: none;
+}
+
+.satellite-panel[data-kind='alarm'] summary {
+  color: #b3543f;
+}
+
+.satellite-panel[data-kind='alarm'] {
+  border-color: #b3543f;
+}
+
+.satellite-body {
+  margin: 0 10px 10px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+
+.satellite-line {
+  margin: 4px 0 0;
+  overflow-wrap: anywhere;
+}
+
+.satellite-error {
+  color: #b3543f;
+}
+
+.satellite-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.satellite-actions button {
+  font-size: 12px;
+  padding: 3px 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: var(--ink);
+  background: none;
+}
+
+.satellite-actions button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
