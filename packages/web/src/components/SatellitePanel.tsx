@@ -1,9 +1,9 @@
-/** Satellite status panel (impl-spec phase3 §5.b item 3): the MG-satellite
- *  lane's metadata hideaway beside SyncStatus — recognition status (the §7
- *  taxonomy rows + degraded/changed-key flags), the drain-state line
- *  (pending count + DEGRADED-STALE), and the four manual actions
- *  ("Recognize now", "Mint capability", "Enqueue test record",
- *  "Refresh drain-state").
+/** Satellite status panel (impl-spec phase3 §5.b item 3 + phase-4 enabler):
+ *  the MG-satellite lane's metadata hideaway beside SyncStatus —
+ *  recognition status (the §7 taxonomy rows + degraded/changed-key flags),
+ *  the drain-state line (pending count + DEGRADED-STALE), and the manual
+ *  actions ("Recognize now", "Mint capability", "Enqueue test record",
+ *  "Flush now", "Refresh drain-state").
  *
  *  Visual-interaction rules: presence WITHOUT focus theft — a collapsed
  *  <details> docked bottom-left (mirroring the sync chip), closed by
@@ -15,6 +15,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import {
   enqueueTestRecord,
+  flushNow,
   mintNow,
   recognizeNow,
   refreshDrainState,
@@ -23,12 +24,13 @@ import {
   type SatelliteSnapshot,
 } from '../lib/satellite.js'
 
-type ActionKind = 'recognize' | 'mint' | 'enqueue' | 'drain-state'
+type ActionKind = 'recognize' | 'mint' | 'enqueue' | 'flush' | 'drain-state'
 
 const ACTION_LABELS: Record<ActionKind, string> = {
   recognize: 'Recognize now',
   mint: 'Mint capability',
   enqueue: 'Enqueue test record',
+  flush: 'Flush now',
   'drain-state': 'Refresh drain-state',
 }
 
@@ -49,6 +51,11 @@ function resultLine(res: SatelliteActionResult): { testid: string; text: string;
       return {
         testid: 'satellite-enqueue-line',
         text: `${res.queued} test record queued locally — delivery rides flush`,
+      }
+    case 'flush':
+      return {
+        testid: 'satellite-flush-line',
+        text: `flush — accepted: ${res.accepted}, remaining: ${res.remaining}`,
       }
     case 'drain-state':
       return {
@@ -137,6 +144,7 @@ export function SatellitePanel() {
                 if (kind === 'recognize') run('recognize', recognizeNow)
                 else if (kind === 'mint') run('mint', mintNow)
                 else if (kind === 'enqueue') run('enqueue', enqueueTestRecord)
+                else if (kind === 'flush') run('flush', flushNow)
                 else run('drain-state', refreshDrainState)
               }}
             >

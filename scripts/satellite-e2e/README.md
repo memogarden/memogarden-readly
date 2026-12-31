@@ -72,7 +72,7 @@ Env overrides: `PAGE_PORT` (8746), `SAT_PORT` (7401; if taken, use a free
 port AND open the app with the fragment `#sat-port=<port>` — discovery's
 first candidate), `READLY_DIST`, `CAP_TTL_DAYS` (7), `SAT_ALLOW_ORIGINS`.
 
-## The four manual steps (fresh origin: Mint FIRST)
+## The manual steps (fresh origin: Mint FIRST)
 
 The pin arrives over the verified core lane (the mint) — a fresh origin
 has no pin, so "Recognize now" honestly reports that until you mint.
@@ -92,14 +92,16 @@ failures.
 3. **Enqueue test record** — button `data-testid="satellite-enqueue"` →
    `data-testid="satellite-enqueue-line"`:
    `1 test record queued locally — delivery rides flush` (persists into
-   IndexedDB db `memogarden-satellite`, outbox store — durability first;
-   flush itself is a lib verb, not one of the four panel actions).
-4. **Refresh drain-state** — button `data-testid="satellite-drain"` →
+   IndexedDB db `memogarden-satellite`, outbox store — durability first).
+4. **Flush now** (phase-4 enabler) — button `data-testid="satellite-flush"` →
+   `data-testid="satellite-flush-line"`:
+   `flush — accepted: 1, remaining: 0` (batches until the local outbox is
+   empty; the rig log narrates `outbox accepted 1 record(s)`; entries stay
+   queued on any failure — the error line carries the typed cause).
+5. **Refresh drain-state** — button `data-testid="satellite-drain"` →
    `data-testid="satellite-drain-line"`:
-   `drain-state — pending 0, last drain never` (pending grows if you flush
-   via the console: `getSatelliteClient()` is exported from
-   `src/lib/satellite.ts`; the mock never drains, so `degraded_stale`
-   stays false).
+   `drain-state — pending 1, last drain never` after the flush above (the
+   mock never drains, so `degraded_stale` stays false).
 
 Rig log lines (page/satellite) narrate every mint, identity serve, and
 outbox/drain-state read — keep them in the E2E transcript.

@@ -381,12 +381,14 @@ async function serveSatellite(req, res) {
 
   // Gate 1 (O8): Host MUST be the IP literal form.
   if (req.headers.host !== `127.0.0.1:${SAT_PORT}`) {
+    console.log('[satellite] host-gate reject: %s %s (host %s)', req.method, url.pathname, req.headers.host)
     res.writeHead(404)
     res.end()
     return
   }
   // Gate 2 (O8): Origin MUST be allowlisted (server-side, not just CORS).
   if (origin === undefined || !ORIGIN_ALLOWLIST.includes(origin)) {
+    console.log('[satellite] origin-gate reject: %s %s (origin %s)', req.method, url.pathname, origin)
     res.writeHead(404)
     res.end()
     return
@@ -408,12 +410,14 @@ async function serveSatellite(req, res) {
   if (url.pathname === '/mg-satellite/identity' && req.method === 'GET') {
     // Gate 3: key_id (404, indistinguishable from an unknown path)
     if (url.searchParams.get('key_id') !== V.INSTANCE_KEY_ID) {
+      console.log('[satellite] key_id-gate reject: %s', url.searchParams.get('key_id'))
       sendJson(res, 404, { error: 'not_found' }, { origin, extraHeaders: cors })
       return
     }
     // Gate 4: nonce grammar (400 — never before the key_id 404)
     const nonce = url.searchParams.get('nonce') ?? ''
     if (!isValidNonce(nonce)) {
+      console.log('[satellite] nonce-gate reject')
       sendJson(res, 400, { error: 'bad_nonce' }, { origin, extraHeaders: cors })
       return
     }

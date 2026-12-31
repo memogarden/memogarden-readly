@@ -1,10 +1,11 @@
-/** SatellitePanel component test (impl-spec phase3 §5.b item 5): the panel
- *  is rendered with the composition module MOCKED (src/lib/satellite.js) —
- *  the lib's own behavior is covered by the vendored lib's suite; here we
- *  pin the SURFACE contract: collapsed-by-default presence, the four manual
- *  actions calling through, outcome lines rendered per action kind, errors
- *  surfaced verbatim (no silent failures), and the ALARM tint (summary +
- *  data-kind) on a first bad-signature verdict.
+/** SatellitePanel component test (impl-spec phase3 §5.b item 5 + phase-4
+ *  enabler): the panel is rendered with the composition module MOCKED
+ *  (src/lib/satellite.js) — the lib's own behavior is covered by the
+ *  vendored lib's suite; here we pin the SURFACE contract: collapsed-by-
+ *  default presence, the manual actions calling through, outcome lines
+ *  rendered per action kind, errors surfaced verbatim (no silent
+ *  failures), and the ALARM tint (summary + data-kind) on a first
+ *  bad-signature verdict.
  */
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -16,11 +17,13 @@ vi.mock('../src/lib/satellite.js', () => ({
   recognizeNow: vi.fn(),
   mintNow: vi.fn(),
   enqueueTestRecord: vi.fn(),
+  flushNow: vi.fn(),
   refreshDrainState: vi.fn(),
 }))
 
 import {
   enqueueTestRecord,
+  flushNow,
   mintNow,
   recognizeNow,
   refreshDrainState,
@@ -50,6 +53,7 @@ beforeEach(() => {
   vi.mocked(recognizeNow).mockReset()
   vi.mocked(mintNow).mockReset()
   vi.mocked(enqueueTestRecord).mockReset()
+  vi.mocked(flushNow).mockReset()
   vi.mocked(refreshDrainState).mockReset()
 })
 
@@ -97,6 +101,15 @@ describe('SatellitePanel', () => {
     fireEvent.click(screen.getByTestId('satellite-enqueue'))
     const line = await screen.findByTestId('satellite-enqueue-line')
     expect(line.textContent).toBe('1 test record queued locally — delivery rides flush')
+  })
+
+  it('Flush now renders accepted/remaining counts', async () => {
+    vi.mocked(flushNow).mockResolvedValue({ ok: true, kind: 'flush', accepted: 1, remaining: 0 })
+    renderPanel()
+    fireEvent.click(screen.getByTestId('satellite-flush'))
+    const line = await screen.findByTestId('satellite-flush-line')
+    expect(flushNow).toHaveBeenCalledTimes(1)
+    expect(line.textContent).toBe('flush — accepted: 1, remaining: 0')
   })
 
   it('Refresh drain-state renders pending count and degraded-stale flag', async () => {

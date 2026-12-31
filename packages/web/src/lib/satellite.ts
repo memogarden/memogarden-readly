@@ -136,7 +136,7 @@ export async function satelliteSnapshot(): Promise<SatelliteSnapshot> {
   }
 }
 
-// --- the four manual actions ----------------------------------------------
+// --- the manual actions ----------------------------------------------------
 
 export type SatelliteActionResult =
   | {
@@ -151,6 +151,7 @@ export type SatelliteActionResult =
     }
   | { ok: true; kind: 'mint'; participant: string; expiresAt: string; rotated: boolean }
   | { ok: true; kind: 'enqueue'; queued: number }
+  | { ok: true; kind: 'flush'; accepted: number; remaining: number }
   | { ok: true; kind: 'drain-state'; state: TypedDrainState }
   | { ok: false; kind: 'error'; message: string }
 
@@ -267,14 +268,49 @@ export function buildTestDrainRecord(): DrainRecord {
 }
 
 /** "Enqueue test record": persist ONE §2a.5-shaped record to the local
- *  outbox (durability first). Delivery happens at flush — the flush verb
- *  rides the composition module too, but the panel's four actions stop at
- *  enqueue (impl-spec §5.b item 3). */
+ *  outbox (durability first). Delivery happens at flush — see flushNow. */
 export async function enqueueTestRecord(): Promise<SatelliteActionResult> {
   try {
     const res = await getSatelliteClient().enqueue([buildTestDrainRecord()])
     return { ok: true, kind: 'enqueue', queued: res.queued }
   } catch (cause) {
+    return asError(cause)
+  }
+}
+
+/** "Flush now": deliver the queued records to the recognized satellite
+ *  (the lib's flushOutbox path — batches of `DEFAULT_FLUSH_BATCH_SIZE`
+ *  until the outbox is empty, Authorization = the stored capability
+ *  document; the facade owns that plumbing and never silently re-mints).
+ *  Needs a recognized origin (this session's, or the persisted port in the
+ *  pin) and a stored capability — honest typed errors otherwise. Entries
+ *  stay queued on any failure (offline posture); the error result carries
+ *  the typed cause + what remains. */
+export async function flushNow(): Promise<SatelliteActionResult> {
+  try {
+    const st = await getSatelliteClient().status()
+    const port = lastRecognizedPort ?? persistedPortFromPin(st.pin)
+    if (port === null) {
+      return {
+        ok: false,
+        kind: 'error',
+        message: 'no recognized satellite origin — Recognize now first',
+      }
+    }
+    const res = await getSatelliteClient().flush({
+      satelliteOrigin: `https://127.0.0.1:${port}`,
+    })
+    if (res.ok) {
+      return { ok: true, kind: 'flush', accepted: res.accepted, remaining: res.remaining }
+    }
+    return {
+      ok: false,
+      kind: 'error',
+      message: `flush failed (${res.error.kind}${res.error.status !== undefined ? `, HTTP ${res.error.status}` : ''}): ${res.error.message} — ${res.remaining} record(s) remain queued`,
+    }
+  } catch (cause) {
+    // FacadeError('no-capability') lands here with its own message —
+    // surfaced verbatim (mint first), never swallowed.
     return asError(cause)
   }
 }
